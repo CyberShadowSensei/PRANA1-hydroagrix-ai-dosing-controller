@@ -130,6 +130,7 @@ def test_manual_pump_start_stop_routes(client):
     """Verify POST /pump/<id>/start and /pump/<id>/stop routes control individual pumps and handle early stop."""
     with patch('hal.pump_start') as mock_start, \
          patch('hal.pump_stop') as mock_stop, \
+         patch('threading.Thread'), \
          patch('dosing.request_dosing_cancellation') as mock_cancel:
         
         res1 = client.post('/pump/1/start', json={"duration": 10})
@@ -146,6 +147,7 @@ def test_manual_pump_all_start_stop_routes(client):
     """Verify POST /pump/all/start and /pump/all/stop batch pump control routes."""
     with patch('hal.pump_start') as mock_start, \
          patch('hal.pump_stop') as mock_stop, \
+         patch('threading.Thread'), \
          patch('dosing.request_dosing_cancellation') as mock_cancel:
         
         res1 = client.post('/pump/all/start', json={"duration": 5})

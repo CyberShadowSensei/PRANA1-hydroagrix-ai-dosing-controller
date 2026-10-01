@@ -463,7 +463,7 @@ def _async_dosing(ph_val, tds_val, l_ph, l_tds):
                             v = live_ph_data[-1].get("value")
                             if v is not None and v >= target_ph:
                                 confirmations[0] += 1
-                                if confirmations[0] >= 5:
+                                if confirmations[0] >= 3:
                                     return True, f"pH reached target {target_ph:.2f} (current: {v:.2f})"
                             else:
                                 confirmations[0] = 0
@@ -475,7 +475,7 @@ def _async_dosing(ph_val, tds_val, l_ph, l_tds):
                         log_event("PUMP_ACTIVATION", "INFO", f"Dosed pH UP for {dose_time_3:.2f}s (Delta: {delta_ph:.2f} pH, target: {target_ph:.2f})")
                         actual_time_3 = _safe_pump_run(3, dose_time_3, stop_condition_fn=_ph_up_stop_check)
                         log_pump_action(3, actual_time_3, "Automatic", flow_rate_ml_per_sec=flow_rate_3)
-                        _last_ph_up_prediction = {'pre_val': current_ph_live, 'predicted_delta': delta_ph, 'time': time.time()}
+                        _last_ph_up_prediction = {'pre_val': current_ph_live, 'actual_time': actual_time_3, 'flow_rate': flow_rate_3, 'reservoir_vol': reservoir_vol, 'time': time.time()}
                         # Re-sample live pH after dose
                         if live_ph_data and live_ph_data[-1].get("status") == "OK":
                             sampled = live_ph_data[-1].get("value")
@@ -497,7 +497,7 @@ def _async_dosing(ph_val, tds_val, l_ph, l_tds):
                             v = live_ph_data[-1].get("value")
                             if v is not None and v <= target_ph:
                                 confirmations[0] += 1
-                                if confirmations[0] >= 5:
+                                if confirmations[0] >= 3:
                                     return True, f"pH reached target {target_ph:.2f} (current: {v:.2f})"
                             else:
                                 confirmations[0] = 0
@@ -505,11 +505,11 @@ def _async_dosing(ph_val, tds_val, l_ph, l_tds):
                             confirmations[0] = 0
                         return False, None
 
-                    if dose_time_4 > 0 and _tank_has_solution(4):
+                    if dose_time_4 > 0 and _tank_has_solution(4) and not _hw_suspended(4):
                         log_event("PUMP_ACTIVATION", "INFO", f"Dosed pH DOWN for {dose_time_4:.2f}s (Delta: {delta_ph:.2f} pH, target: {target_ph:.2f})")
                         actual_time_4 = _safe_pump_run(4, dose_time_4, stop_condition_fn=_ph_down_stop_check)
                         log_pump_action(4, actual_time_4, "Automatic", flow_rate_ml_per_sec=flow_rate_4)
-                        _last_ph_down_prediction = {'pre_val': current_ph_live, 'predicted_delta': delta_ph, 'time': time.time()}
+                        _last_ph_down_prediction = {'pre_val': current_ph_live, 'actual_time': actual_time_4, 'flow_rate': flow_rate_4, 'reservoir_vol': reservoir_vol, 'time': time.time()}
                         # Re-sample live pH after dose
                         if live_ph_data and live_ph_data[-1].get("status") == "OK":
                             sampled = live_ph_data[-1].get("value")
@@ -589,7 +589,7 @@ def _async_dosing(ph_val, tds_val, l_ph, l_tds):
                                         current = live_tds_data[-1].get("value")
                                         if current is not None and current >= target_tds:
                                             confirmations[0] += 1
-                                            if confirmations[0] >= 5:
+                                            if confirmations[0] >= 3:
                                                 return True, f"EC reached target {target_tds:.2f} (current: {current:.2f})"
                                         else:
                                             confirmations[0] = 0
@@ -597,18 +597,23 @@ def _async_dosing(ph_val, tds_val, l_ph, l_tds):
                                         confirmations[0] = 0
                                     return False, None
 
+                                ec_actual_ml = 0.0
                                 # Pump 1 (Nutrient A)
                                 if dose_time_1 > 0:
                                     log_event("PUMP_ACTIVATION", "INFO", f"Dosed Nutrient A for {dose_time_1:.2f}s (Delta: {delta_ec:.2f} EC)")
                                     actual_time_1 = _safe_pump_run(1, dose_time_1, stop_condition_fn=_ec_stop_check)
                                     log_pump_action(1, actual_time_1, "Automatic", flow_rate_ml_per_sec=flow_rate_1)
-                                    _last_ec_prediction = {'pre_val': tds_val, 'predicted_delta': delta_ec, 'time': time.time()}
+                                    ec_actual_ml += actual_time_1 * flow_rate_1
                                     time.sleep(nut_gap_s)
                                 # Pump 2 (Nutrient B)
                                 if dose_time_2 > 0:
                                     log_event("PUMP_ACTIVATION", "INFO", f"Dosed Nutrient B for {dose_time_2:.2f}s")
                                     actual_time_2 = _safe_pump_run(2, dose_time_2, stop_condition_fn=_ec_stop_check)
                                     log_pump_action(2, actual_time_2, "Automatic", flow_rate_ml_per_sec=flow_rate_2)
+                                    ec_actual_ml += actual_time_2 * flow_rate_2
+                                # Store prediction after BOTH pumps with actual volume
+                                if ec_actual_ml > 0:
+                                    _last_ec_prediction = {'pre_val': tds_val, 'actual_ml': ec_actual_ml, 'reservoir_vol': reservoir_vol, 'time': time.time()}
 
             elif l_tds and l_tds.is_active and tds_val > l_tds.max_value:
                 log_event("EC_DANGER_ALARM", "ALARM", f"EC value {tds_val} exceeds limit {l_tds.max_value}. Dosing halted.", {"current_ec": tds_val})
@@ -617,8 +622,9 @@ def _async_dosing(ph_val, tds_val, l_ph, l_tds):
         for p in [1, 2, 3, 4]:
             try:
                 hal.pump_stop(p)
-            except Exception:
-                pass
+            except Exception as e:
+                log_event("PUMP_STOP_FAILED", "DANGER", f"Critical failure stopping pump {p}: {e}")
+                print(f"DANGER: Failed to stop pump {p}: {e}")
         is_dosing_active = False
 
 def save_system_config(config, config_path="system_config.json"):
@@ -628,6 +634,12 @@ def save_system_config(config, config_path="system_config.json"):
     os.replace(tmp_path, config_path)
 
 def _evaluate_last_dose(current_tds, current_ph, config):
+    """Evaluate the last dose's effectiveness and auto-calibrate dosing factors.
+
+    Uses EMPIRICAL factor calculation: factor = actual_mL / (actual_delta × reservoir_vol).
+    This replaces the old ratio-based approach that caused factor runaway when doses
+    were capped at max time or cut short by mid-dose cutoff.
+    """
     global _last_ec_prediction, _last_ph_up_prediction, _last_ph_down_prediction
 
     # If the system is currently in a drain cycle (probe dry/unsubmerged),
@@ -639,83 +651,89 @@ def _evaluate_last_dose(current_tds, current_ph, config):
 
     nutrient_impact_tracker.evaluate_impact(current_ph, cooldown_s)
 
+    # --- EC calibration (empirical factor from actual volume) ---
     if _last_ec_prediction:
-        actual_delta = current_tds - _last_ec_prediction['pre_val']
-        predicted_delta = _last_ec_prediction['predicted_delta']
-        if predicted_delta > 0:
-            ratio = actual_delta / predicted_delta if actual_delta > 0 else None
-            current_factor = float(config.get("nutrient_ml_per_l_per_ec", 2.0))
-            if ratio is not None and ratio > 0:
-                correction = current_factor / ratio
-                new_factor = round(current_factor * 0.8 + correction * 0.2, 4)
-                new_factor = max(0.5, min(new_factor, current_factor * 2.0, 50.0))
-                config["nutrient_ml_per_l_per_ec"] = new_factor
-                save_system_config(config)
-                log_event("DOSING_CALIBRATION", "INFO",
-                          f"EC factor adjusted: {current_factor:.4f} -> {new_factor:.4f} (ratio: {ratio:.2f})")
-                _record_hw_success("ec")
-            else:
-                # actual_delta <= 0: sensor showed no rise after dose.
-                # Do NOT scale up the factor — that compounds errors when the tank
-                # is empty or the tubing is blocked.
-                log_event("CALIBRATION_SKIP_NO_MOVEMENT", "WARNING",
-                          f"EC calibration skipped — no EC rise observed after dose "
-                          f"(pre: {_last_ec_prediction['pre_val']:.2f}, current: {current_tds:.2f}). "
-                          f"Check Tank 1/2 levels and tubing.")
-                _record_hw_fault("ec")
+        pred = _last_ec_prediction
+        actual_delta = current_tds - pred['pre_val']
+        actual_ml = pred.get('actual_ml', 0)
+        res_vol = pred.get('reservoir_vol', float(config.get("reservoir_volume_l", 50.0)))
+        current_factor = float(config.get("nutrient_ml_per_l_per_ec", 2.0))
+
+        if actual_delta > 0.01 and actual_ml > 0:
+            # Direct empirical measurement: how much mL was needed per EC×L
+            empirical_factor = actual_ml / (actual_delta * res_vol)
+            new_factor = round(current_factor * 0.7 + empirical_factor * 0.3, 4)
+            new_factor = max(0.5, min(new_factor, 20.0))
+            config["nutrient_ml_per_l_per_ec"] = new_factor
+            save_system_config(config)
+            log_event("DOSING_CALIBRATION", "INFO",
+                      f"EC factor adjusted: {current_factor:.4f} -> {new_factor:.4f} "
+                      f"(empirical: {empirical_factor:.4f}, dosed: {actual_ml:.1f}mL, "
+                      f"delta: {actual_delta:.3f})")
+            _record_hw_success("ec")
+        elif actual_delta <= 0 and actual_ml > 0:
+            log_event("CALIBRATION_SKIP_NO_MOVEMENT", "WARNING",
+                      f"EC calibration skipped — no EC rise observed after dose "
+                      f"(pre: {pred['pre_val']:.2f}, current: {current_tds:.2f}, "
+                      f"dosed: {actual_ml:.1f}mL). Check Tank 1/2 levels and tubing.")
+            _record_hw_fault("ec")
 
         _last_ec_prediction = None
 
+    # --- pH UP calibration (empirical factor from actual volume) ---
     if _last_ph_up_prediction:
-        actual_delta = current_ph - _last_ph_up_prediction['pre_val']
-        predicted_delta = _last_ph_up_prediction['predicted_delta']
-        if predicted_delta > 0:
-            ratio = actual_delta / predicted_delta if actual_delta > 0 else None
-            current_factor = float(config.get("ph_up_ml_per_l_per_ph", 0.5))
-            if ratio is None or ratio <= 0:
-                # pH did not rise after dose. Likely causes: Tank 3 (pH UP) is empty,
-                # airlock in tubing, or peristaltic pump head failure.
-                # DO NOT increase the factor — that just makes the next dose longer
-                # with the same no-effect result, wasting solution and masking the fault.
-                log_event("CALIBRATION_SKIP_NO_MOVEMENT", "WARNING",
-                          f"pH UP calibration skipped — no pH rise observed after {_last_ph_up_prediction['predicted_delta']:.2f} pH dose "
-                          f"(pre: {_last_ph_up_prediction['pre_val']:.2f}, current: {current_ph:.2f}). "
-                          f"Check Tank 3 (pH UP) level and tubing. Current factor: {current_factor:.4f}")
-                _record_hw_fault(3)
-            else:
-                correction = current_factor / ratio
-                new_factor = round(current_factor * 0.8 + correction * 0.2, 4)
-                # Cap single-step change to 2x to prevent overreaction
-                new_factor = max(0.1, min(new_factor, current_factor * 2.0, 10.0))
-                config["ph_up_ml_per_l_per_ph"] = new_factor
-                save_system_config(config)
-                log_event("DOSING_CALIBRATION", "INFO",
-                          f"pH UP factor adjusted: {current_factor:.4f} -> {new_factor:.4f} (ratio: {ratio:.2f})")
-                _record_hw_success(3)
+        pred = _last_ph_up_prediction
+        actual_delta = current_ph - pred['pre_val']
+        actual_ml = pred.get('actual_time', 0) * pred.get('flow_rate', 0)
+        res_vol = pred.get('reservoir_vol', float(config.get("reservoir_volume_l", 50.0)))
+        current_factor = float(config.get("ph_up_ml_per_l_per_ph", 0.5))
+
+        if actual_delta > 0.02 and actual_ml > 0:
+            empirical_factor = actual_ml / (actual_delta * res_vol)
+            new_factor = round(current_factor * 0.7 + empirical_factor * 0.3, 6)
+            new_factor = max(0.001, min(new_factor, 5.0))
+            config["ph_up_ml_per_l_per_ph"] = new_factor
+            save_system_config(config)
+            log_event("DOSING_CALIBRATION", "INFO",
+                      f"pH UP factor adjusted: {current_factor:.6f} -> {new_factor:.6f} "
+                      f"(empirical: {empirical_factor:.6f}, dosed: {actual_ml:.2f}mL, "
+                      f"delta: {actual_delta:.3f})")
+            _record_hw_success(3)
+        elif actual_delta <= 0 and actual_ml > 0:
+            log_event("CALIBRATION_SKIP_NO_MOVEMENT", "WARNING",
+                      f"pH UP calibration skipped — no pH rise observed after "
+                      f"{actual_ml:.2f}mL dose (pre: {pred['pre_val']:.2f}, "
+                      f"current: {current_ph:.2f}). Check Tank 3 and tubing. "
+                      f"Current factor: {current_factor:.6f}")
+            _record_hw_fault(3)
         _last_ph_up_prediction = None
 
-
+    # --- pH DOWN calibration (empirical factor from actual volume) ---
     if _last_ph_down_prediction:
-        actual_delta = _last_ph_down_prediction['pre_val'] - current_ph
-        predicted_delta = _last_ph_down_prediction['predicted_delta']
-        if predicted_delta > 0:
-            ratio = actual_delta / predicted_delta if actual_delta > 0 else None
-            current_factor = float(config.get("ph_down_ml_per_l_per_ph", 0.5))
-            if ratio is None or ratio <= 0:
-                log_event("CALIBRATION_SKIP_NO_MOVEMENT", "WARNING",
-                          f"pH DOWN calibration skipped — no pH drop observed after dose "
-                          f"(pre: {_last_ph_down_prediction['pre_val']:.2f}, current: {current_ph:.2f}). "
-                          f"Check Tank 4 (pH DOWN) level and tubing. Current factor: {current_factor:.4f}")
-                _record_hw_fault(4)
-            else:
-                correction = current_factor / ratio
-                new_factor = round(current_factor * 0.8 + correction * 0.2, 4)
-                new_factor = max(0.1, min(new_factor, current_factor * 2.0, 10.0))
-                config["ph_down_ml_per_l_per_ph"] = new_factor
-                save_system_config(config)
-                log_event("DOSING_CALIBRATION", "INFO",
-                          f"pH DOWN factor adjusted: {current_factor:.4f} -> {new_factor:.4f} (ratio: {ratio:.2f})")
-                _record_hw_success(4)
+        pred = _last_ph_down_prediction
+        actual_delta = pred['pre_val'] - current_ph  # positive = pH dropped (good)
+        actual_ml = pred.get('actual_time', 0) * pred.get('flow_rate', 0)
+        res_vol = pred.get('reservoir_vol', float(config.get("reservoir_volume_l", 50.0)))
+        current_factor = float(config.get("ph_down_ml_per_l_per_ph", 0.5))
+
+        if actual_delta > 0.02 and actual_ml > 0:
+            empirical_factor = actual_ml / (actual_delta * res_vol)
+            new_factor = round(current_factor * 0.7 + empirical_factor * 0.3, 6)
+            new_factor = max(0.001, min(new_factor, 5.0))
+            config["ph_down_ml_per_l_per_ph"] = new_factor
+            save_system_config(config)
+            log_event("DOSING_CALIBRATION", "INFO",
+                      f"pH DOWN factor adjusted: {current_factor:.6f} -> {new_factor:.6f} "
+                      f"(empirical: {empirical_factor:.6f}, dosed: {actual_ml:.2f}mL, "
+                      f"delta: {actual_delta:.3f})")
+            _record_hw_success(4)
+        elif actual_delta <= 0 and actual_ml > 0:
+            log_event("CALIBRATION_SKIP_NO_MOVEMENT", "WARNING",
+                      f"pH DOWN calibration skipped — no pH drop observed after "
+                      f"{actual_ml:.2f}mL dose (pre: {pred['pre_val']:.2f}, "
+                      f"current: {current_ph:.2f}). Check Tank 4 and tubing. "
+                      f"Current factor: {current_factor:.6f}")
+            _record_hw_fault(4)
         _last_ph_down_prediction = None
 
 

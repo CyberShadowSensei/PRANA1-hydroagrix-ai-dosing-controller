@@ -330,3 +330,24 @@ class NutrientObservations(db.Model):
     post_ph = db.Column(db.Float, nullable=False)
     delta_ph = db.Column(db.Float, nullable=False)
     timestamp = db.Column(db.DateTime, default=datetime.utcnow)
+
+class ProactiveInsight(db.Model):
+    __tablename__ = 'proactive_insights'
+    id = db.Column(db.Integer, primary_key=True)
+    severity = db.Column(db.String(20), nullable=False) # INFO, WARNING, DANGER
+    title = db.Column(db.String(100), nullable=False)
+    message = db.Column(db.Text, nullable=False)
+    is_read = db.Column(db.Boolean, default=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+    def to_json(self):
+        ts_obj = self.created_at or datetime.utcnow()
+        localized_date = ts_obj.replace(tzinfo=pytz.UTC).astimezone(DEFAULT_TIMEZONE)
+        return {
+            "id": self.id,
+            "severity": self.severity,
+            "title": self.title,
+            "message": self.message,
+            "is_read": self.is_read,
+            "created_at": localized_date.strftime('%Y-%m-%d %H:%M:%S %Z')
+        }

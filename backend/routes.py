@@ -1536,3 +1536,27 @@ def get_circulation_status():
             "success": False,
             "error": str(e)
         }), 500
+
+@app.route("/api/insights/active", methods=["GET"])
+def get_active_insights():
+    """Returns all unread proactive insights for the dashboard widget."""
+    try:
+        from models import ProactiveInsight
+        insights = ProactiveInsight.query.filter_by(is_read=False).order_by(ProactiveInsight.id.desc()).all()
+        return jsonify([i.to_json() for i in insights]), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/insights/<int:insight_id>/dismiss", methods=["POST"])
+def dismiss_insight(insight_id):
+    """Marks a specific proactive insight as read so it disappears from the dashboard."""
+    try:
+        from models import ProactiveInsight
+        insight = ProactiveInsight.query.get(insight_id)
+        if not insight:
+            return jsonify({"error": "Insight not found"}), 404
+        insight.is_read = True
+        db.session.commit()
+        return jsonify({"message": "Insight dismissed"}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500

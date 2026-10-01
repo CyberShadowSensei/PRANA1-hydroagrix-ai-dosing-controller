@@ -13,17 +13,17 @@ import Pump from './components/Pump'
 import './style.css'
 
 const Layout = () => {
-  return (
-    <>
-        <PlantCamera/>
-        {/* <LightControl/> */}
-        <MoistureSensor/>
-        <Temperature/>
-        <TDS/>
-        <Dashboard/>
-        <Pump/>
-    </>
-  )
+ return (
+ <>
+ <PlantCamera/>
+ {/* <LightControl/> */}
+ <MoistureSensor/>
+ <Temperature/>
+ <TDS/>
+ <Dashboard/>
+ <Pump/>
+ </>
+ )
 }
 
 export default Layout

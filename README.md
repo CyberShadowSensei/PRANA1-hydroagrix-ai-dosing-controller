@@ -65,6 +65,8 @@ flowchart TB
         
         DOSING_ENGINE --> DB[("SQLite DB (WAL Mode)\n(mydatabase.db)")]
         REST_API --> DB
+        
+        INSIGHT_ENGINE["InsightEngine Daemon\n(insight_engine.py)"] -->|1h/4h Trend Analysis| DB
     end
 
     subgraph FRONTEND ["Operator Interface (React 18 / Vite / Tailwind)"]
@@ -77,6 +79,8 @@ flowchart TB
         REST_API <-->|HTTP REST Requests| PRESETS_MGR["Plant Presets Manager\n(PlantPresets.jsx)"]
         REST_API <-->|HTTP REST Requests| PUMP_CTRL["Manual Controls & Priming\n(Pump.jsx)"]
         REST_API <-->|HTTP REST Requests| SETTINGS["Configuration & Calibration\n(Settings.jsx)"]
+        REST_API <-->|HTTP REST Requests| INSIGHT_WIDGET["Proactive Insights UI\n(InsightWidget.jsx)"]
+        INSIGHT_WIDGET --> DASHBOARD
     end
 ```
 

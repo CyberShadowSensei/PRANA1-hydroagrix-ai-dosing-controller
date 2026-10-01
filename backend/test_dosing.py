@@ -458,25 +458,35 @@ class TestDosing(unittest.TestCase):
     @patch('dosing.save_system_config')
     @patch('dosing.log_event')
     def test_evaluate_last_dose_adaptive_recalibration(self, mock_log_event, mock_save_config):
-        """Verify _evaluate_last_dose adjusts nutrient, pH UP, and pH DOWN factors based on actual vs predicted delta."""
+        """Verify _evaluate_last_dose adjusts nutrient, pH UP, and pH DOWN factors using empirical measurement."""
         import dosing
         import time
         now = time.time()
-        dosing._last_ec_prediction = {'pre_val': 1.0, 'predicted_delta': 0.5, 'time': now - 1000}
-        dosing._last_ph_up_prediction = {'pre_val': 5.0, 'predicted_delta': 0.5, 'time': now - 1000}
-        dosing._last_ph_down_prediction = {'pre_val': 7.0, 'predicted_delta': 0.5, 'time': now - 1000}
+        # EC prediction: dosed 50mL total, reservoir 200L
+        dosing._last_ec_prediction = {'pre_val': 1.0, 'actual_ml': 50.0, 'reservoir_vol': 200.0, 'time': now - 1000}
+        # pH UP prediction: pump ran 10s at 0.5 mL/s = 5mL, reservoir 200L
+        dosing._last_ph_up_prediction = {'pre_val': 5.0, 'actual_time': 10.0, 'flow_rate': 0.5, 'reservoir_vol': 200.0, 'time': now - 1000}
+        # pH DOWN prediction: pump ran 10s at 0.5 mL/s = 5mL, reservoir 200L
+        dosing._last_ph_down_prediction = {'pre_val': 7.0, 'actual_time': 10.0, 'flow_rate': 0.5, 'reservoir_vol': 200.0, 'time': now - 1000}
         
         config = {
             "cooldown_minutes": 15.0,
+            "reservoir_volume_l": 200.0,
             "nutrient_ml_per_l_per_ec": 2.0,
             "ph_up_ml_per_l_per_ph": 0.5,
             "ph_down_ml_per_l_per_ph": 0.5
         }
         
+        # current_tds=1.25 → EC delta = 0.25, empirical = 50/(0.25*200) = 1.0
+        # new EC factor = 2.0*0.7 + 1.0*0.3 = 1.7
+        # current_ph=5.25 → pH UP delta = 0.25, empirical = 5/(0.25*200) = 0.1
+        # new pH UP factor = 0.5*0.7 + 0.1*0.3 = 0.38
+        # pH DOWN: delta = 7.0 - 5.25 = 1.75, empirical = 5/(1.75*200) = 0.01429
+        # new pH DOWN factor = 0.5*0.7 + 0.01429*0.3 = 0.354286 → 0.354286
         dosing._evaluate_last_dose(current_tds=1.25, current_ph=5.25, config=config)
         
-        self.assertEqual(config["nutrient_ml_per_l_per_ec"], 2.4)
-        self.assertEqual(config["ph_up_ml_per_l_per_ph"], 0.6)
+        self.assertEqual(config["nutrient_ml_per_l_per_ec"], 1.7)
+        self.assertAlmostEqual(config["ph_up_ml_per_l_per_ph"], 0.38, places=5)
         self.assertIsNone(dosing._last_ec_prediction)
         self.assertIsNone(dosing._last_ph_up_prediction)
 

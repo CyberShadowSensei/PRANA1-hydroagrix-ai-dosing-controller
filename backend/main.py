@@ -15,7 +15,7 @@ from routes import *
 from sensors import fetch_ph, fetch_tds, fetch_th, log_event, live_ph_data, live_tds_data, live_th_data
 from dosing import check_and_adjust_sensors
 from camera_ml import camera_worker, generate_timelapse, start_plant_monitor
-
+from insight_engine import insight_engine
 def signal_handler(sig, frame):
     print("DEBUG: Shutting down backend...")
     log_event("SYSTEM_SHUTDOWN", "SYSTEM", "Controller service shutdown requested.")
@@ -560,4 +560,8 @@ if __name__ == "__main__":
     socketio.start_background_task(fetch_loop)
     socketio.start_background_task(aggregation_loop)
     socketio.start_background_task(daily_digest_loop)
+    
+    # Start Proactive Insight Engine
+    insight_engine.start()
+    
     socketio.run(app, host='0.0.0.0', port=5000, debug=True, use_reloader=False, allow_unsafe_werkzeug=True)

@@ -258,8 +258,8 @@ class TestPredictionRecording(unittest.TestCase):
         pred = dosing._last_ec_prediction
         self.assertIsNotNone(pred)
         self.assertAlmostEqual(pred['pre_val'], 1.5)
-        # target edge = 2.2, delta = 2.2 - 1.5 = 0.7
-        self.assertAlmostEqual(pred['predicted_delta'], 0.7)
+        self.assertGreater(pred['actual_ml'], 0)
+        self.assertEqual(pred['reservoir_vol'], 50.0)
         self.assertIn('time', pred)
 
     def test_ph_up_prediction_recorded_after_dose(self):
@@ -280,8 +280,9 @@ class TestPredictionRecording(unittest.TestCase):
         pred = dosing._last_ph_up_prediction
         self.assertIsNotNone(pred)
         self.assertAlmostEqual(pred['pre_val'], 5.0)
-        # target edge = 5.7, delta = 5.7 - 5.0 = 0.7
-        self.assertAlmostEqual(pred['predicted_delta'], 0.7)
+        self.assertGreater(pred['actual_time'], 0)
+        self.assertEqual(pred['flow_rate'], 1.0)
+        self.assertEqual(pred['reservoir_vol'], 50.0)
 
     def test_ph_down_prediction_recorded_after_dose(self):
         """_last_ph_down_prediction is set after a pH DOWN dose fires."""
@@ -301,8 +302,9 @@ class TestPredictionRecording(unittest.TestCase):
         pred = dosing._last_ph_down_prediction
         self.assertIsNotNone(pred)
         self.assertAlmostEqual(pred['pre_val'], 7.0)
-        # target edge = 6.3, delta = 7.0 - 6.3 = 0.7
-        self.assertAlmostEqual(pred['predicted_delta'], 0.7)
+        self.assertGreater(pred['actual_time'], 0)
+        self.assertEqual(pred['flow_rate'], 1.0)
+        self.assertEqual(pred['reservoir_vol'], 50.0)
 
     def test_no_prediction_when_in_range(self):
         """No prediction is set when sensors are within limits."""
@@ -340,7 +342,8 @@ class TestEvaluateLastDose(unittest.TestCase):
 
         dosing._last_ec_prediction = {
             'pre_val': 1.0,
-            'predicted_delta': 1.0,  # predicted EC would rise by 1.0
+            'actual_ml': 100.0,
+            'reservoir_vol': 50.0,
             'time': time.time() - age,
         }
 
@@ -372,7 +375,7 @@ class TestEvaluateLastDose(unittest.TestCase):
     def test_underdose_nudges_factor_up(self):
         """If actual EC rise was half of predicted (50%), factor should increase."""
         cfg = _make_config(nutrient_ml_per_l_per_ec=2.0)
-        # predicted_delta=1.0 EC; actual only rose by 0.5 (from 1.0 to 1.5)
+        # 100mL in 50L expected delta=1.0 at factor=2.0; actual only rose by 0.5 (from 1.0 to 1.5)
         written, mock_log = self._call_evaluate(current_tds=1.5, current_ph=6.0, config=cfg)
 
         new_factor = written.get('nutrient_ml_per_l_per_ec')
@@ -386,7 +389,7 @@ class TestEvaluateLastDose(unittest.TestCase):
     def test_overdose_nudges_factor_down(self):
         """If actual EC rise was double predicted (200%), factor should decrease."""
         cfg = _make_config(nutrient_ml_per_l_per_ec=2.0)
-        # predicted_delta=1.0; actual rose by 2.0 (from 1.0 to 3.0)
+        # actual rose by 2.0 (from 1.0 to 3.0)
         written, mock_log = self._call_evaluate(current_tds=3.0, current_ph=6.0, config=cfg)
 
         new_factor = written.get('nutrient_ml_per_l_per_ec')
@@ -396,7 +399,7 @@ class TestEvaluateLastDose(unittest.TestCase):
     def test_perfect_dose_factor_unchanged(self):
         """If actual delta exactly matches predicted, factor stays the same."""
         cfg = _make_config(nutrient_ml_per_l_per_ec=2.0)
-        # predicted=1.0, actual=1.0 -> ratio=1.0 -> correction=current -> new=current
+        # actual=1.0 delta -> empirical=2.0 -> new=2.0
         written, _ = self._call_evaluate(current_tds=2.0, current_ph=6.0, config=cfg)
 
         new_factor = written.get('nutrient_ml_per_l_per_ec', 2.0)
@@ -413,7 +416,7 @@ class TestEvaluateLastDose(unittest.TestCase):
         """
         cfg = _make_config(nutrient_ml_per_l_per_ec=2.0)
         dosing._last_ec_prediction = {
-            'pre_val': 2.0, 'predicted_delta': 1.0,
+            'pre_val': 2.0, 'actual_ml': 100.0, 'reservoir_vol': 50.0,
             'time': time.time() - 1000
         }
         # Reset hw fault state so we start clean
@@ -438,11 +441,10 @@ class TestEvaluateLastDose(unittest.TestCase):
 
 
     def test_factor_clamped_to_max(self):
-        """A massive underdose cannot push factor above 10.0."""
-        # Start with current_factor=9.9; ratio=0.001 (almost no effect seen)
+        """A massive underdose cannot push factor above 20.0."""
         cfg = _make_config(nutrient_ml_per_l_per_ec=9.9)
         dosing._last_ec_prediction = {
-            'pre_val': 1.0, 'predicted_delta': 1.0,
+            'pre_val': 1.0, 'actual_ml': 100.0, 'reservoir_vol': 50.0,
             'time': time.time() - 1000
         }
         written = {}
@@ -464,17 +466,17 @@ class TestEvaluateLastDose(unittest.TestCase):
         with patch('builtins.open', side_effect=fake_open), \
              patch('os.replace'), \
              patch('dosing.log_event'):
-            # actual=1.001 -> actual_delta=0.001 -> ratio=0.001 -> correction=9900
-            _evaluate_last_dose(1.001, 6.0, cfg)
+            # actual=1.02 -> actual_delta=0.02 -> empirical=100 -> clamped at 20.0
+            _evaluate_last_dose(1.02, 6.0, cfg)
 
         new_factor = written.get('nutrient_ml_per_l_per_ec', 0)
-        self.assertLessEqual(new_factor, 50.0, "Factor must be clamped at 50.0")
+        self.assertLessEqual(new_factor, 20.0, "Factor must be clamped at 20.0")
 
     def test_factor_clamped_to_min(self):
         """A massive overdose cannot push factor below 0.5."""
         cfg = _make_config(nutrient_ml_per_l_per_ec=0.6)
         dosing._last_ec_prediction = {
-            'pre_val': 1.0, 'predicted_delta': 1.0,
+            'pre_val': 1.0, 'actual_ml': 10.0, 'reservoir_vol': 50.0,
             'time': time.time() - 1000
         }
         written = {}
@@ -496,7 +498,7 @@ class TestEvaluateLastDose(unittest.TestCase):
         with patch('builtins.open', side_effect=fake_open), \
              patch('os.replace'), \
              patch('dosing.log_event'):
-            # actual=1000 -> ratio=999 -> correction tiny -> new_factor < 0.5
+            # actual=1000 -> ratio tiny -> new_factor < 0.5
             _evaluate_last_dose(1001.0, 6.0, cfg)
 
 
@@ -507,7 +509,7 @@ class TestEvaluateLastDose(unittest.TestCase):
         """_last_ec_prediction is set to None after evaluation regardless of outcome."""
         cfg = _make_config(nutrient_ml_per_l_per_ec=2.0)
         dosing._last_ec_prediction = {
-            'pre_val': 1.0, 'predicted_delta': 1.0,
+            'pre_val': 1.0, 'actual_ml': 100.0, 'reservoir_vol': 50.0,
             'time': time.time() - 1000
         }
         with patch('builtins.open', mock_open()), \
@@ -521,7 +523,10 @@ class TestEvaluateLastDose(unittest.TestCase):
         """_evaluate_last_dose also corrects ph_up_ml_per_l_per_ph."""
         cfg = _make_config(ph_up_ml_per_l_per_ph=0.5, cooldown_minutes=0.0)
         dosing._last_ph_up_prediction = {
-            'pre_val': 5.0, 'predicted_delta': 1.0,
+            'pre_val': 5.0,
+            'actual_time': 50.0,
+            'flow_rate': 1.0,
+            'reservoir_vol': 50.0,
             'time': time.time() - 10
         }
         written = {}
@@ -543,7 +548,7 @@ class TestEvaluateLastDose(unittest.TestCase):
         with patch('builtins.open', side_effect=fake_open), \
              patch('os.replace'), \
              patch('dosing.log_event'):
-            # actual pH rose from 5.0 to 5.5 -> actual_delta=0.5, predicted=1.0 -> underdose
+            # actual pH rose from 5.0 to 5.5 -> actual_delta=0.5, empirical=2.0 -> underdose -> factor increases
             _evaluate_last_dose(2.0, 5.5, cfg)
 
         new_factor = written.get('ph_up_ml_per_l_per_ph')
@@ -554,7 +559,10 @@ class TestEvaluateLastDose(unittest.TestCase):
         """_evaluate_last_dose also corrects ph_down_ml_per_l_per_ph."""
         cfg = _make_config(ph_down_ml_per_l_per_ph=0.5, cooldown_minutes=0.0)
         dosing._last_ph_down_prediction = {
-            'pre_val': 7.0, 'predicted_delta': 1.0,
+            'pre_val': 7.0,
+            'actual_time': 50.0,
+            'flow_rate': 1.0,
+            'reservoir_vol': 50.0,
             'time': time.time() - 10
         }
         written = {}
@@ -576,7 +584,7 @@ class TestEvaluateLastDose(unittest.TestCase):
         with patch('builtins.open', side_effect=fake_open), \
              patch('os.replace'), \
              patch('dosing.log_event'):
-            # actual pH dropped from 7.0 to 6.5 -> pre_val - current = 0.5, predicted=1.0 -> underdose
+            # actual pH dropped from 7.0 to 6.5 -> pre_val - current = 0.5, empirical=2.0 -> underdose -> factor increases
             _evaluate_last_dose(2.0, 6.5, cfg)
 
         new_factor = written.get('ph_down_ml_per_l_per_ph')

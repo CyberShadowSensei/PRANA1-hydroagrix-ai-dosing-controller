@@ -14,7 +14,7 @@ console.log("FIX APPLIED: Axios Base URL set to:", axios.defaults.baseURL);
 
 
 ReactDOM.createRoot(document.getElementById('root')).render(
-  <BrowserRouter>
-    <App />
-  </BrowserRouter>
+ <BrowserRouter>
+ <App />
+ </BrowserRouter>
 )

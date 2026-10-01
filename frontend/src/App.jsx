@@ -18,24 +18,24 @@ import Settings from "./pages/Settings";
 import './index.css';
 
 const SensorDashboard = () => {
-  return (
-    <Routes>
-      <Route element={<Layout />}>
-        <Route path="/" element={<Navigate to="dashboard" replace />}/>
-        <Route path="/camera" element={<PlantCamera/>}/>
-        <Route path="/history" element={<History/>}/>
-        <Route path="/moist" element={<MoistureSensor/>}/>
-        <Route path="/temp" element={<Temperature/>}/>
-        <Route path="/tds" element={<TDS/>}/>
-        <Route path="/ph" element={<PHSensor/>}/>
-        <Route path="/dashboard" element={<Dashboard/>}/>
-        <Route path="/pump" element={<Pump/>}/>
-        <Route path="/plant-presets" element={<PlantPresets/>}/>
-        <Route path="/settings" element={<Settings/>}/>
-        <Route path="/*" element={<Navigate to="/dashboard" replace />}/>
-      </Route>
-    </Routes>
-  );
+ return (
+ <Routes>
+ <Route element={<Layout />}>
+ <Route path="/" element={<Navigate to="dashboard" replace />}/>
+ <Route path="/camera" element={<PlantCamera/>}/>
+ <Route path="/history" element={<History/>}/>
+ <Route path="/moist" element={<MoistureSensor/>}/>
+ <Route path="/temp" element={<Temperature/>}/>
+ <Route path="/tds" element={<TDS/>}/>
+ <Route path="/ph" element={<PHSensor/>}/>
+ <Route path="/dashboard" element={<Dashboard/>}/>
+ <Route path="/pump" element={<Pump/>}/>
+ <Route path="/plant-presets" element={<PlantPresets/>}/>
+ <Route path="/settings" element={<Settings/>}/>
+ <Route path="/*" element={<Navigate to="/dashboard" replace />}/>
+ </Route>
+ </Routes>
+ );
 };
 
 export default SensorDashboard;
