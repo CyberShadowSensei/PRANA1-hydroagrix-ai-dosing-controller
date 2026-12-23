@@ -1,6 +1,6 @@
-# Prana 1 Architecture Map
+# PRANA 1 (Precision Resource & Nutrient Automation) Architecture Map
 
-**Repository basis:** current working tree of `hydroagrix-ai-dosing-controller`  
+**Repository basis:** current working tree of `PRANA1-hydroagrix-ai-dosing-controller`  
 **System name used by the repository:** PRANA 1 (Precision Resource & Nutrient Automation) / Hydroagrix Automated Smart Dosing & Nutrient Controller  
 **Deployment target:** Raspberry Pi / Seeed reTerminal Linux SBC  
 **Map scope:** implemented repository interfaces, runtime flows, and documented gaps

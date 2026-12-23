@@ -57,8 +57,10 @@ graph TD
         DosingEngine -->|Pump Trigger / Emergency Halt| HAL
         DosingEngine --> DB[("SQLite DB (mydatabase.db)")]
 
-        CameraML["camera_ml.py (HSV / YOLO Crop Growth Classifier)"] --> CAM
+        CameraML["camera_ml.py (Daily Photo Monitor & Advisory HSV/YOLO)"] --> CAM
         GrowHelper["grow_cycle_helper.py (Cycle Day & Phase Progression)"] --> DosingEngine
+        InsightEngine["insight_engine.py (Trend Proof, Forecasts & EcTrial)"] --> DB
+        InsightEngine -->|Active Auto Trial Overlay| DosingEngine
 
         RestAPI["routes.py (Flask REST API Endpoints)"] --> DB
         RestAPI --> HAL
@@ -73,11 +75,13 @@ graph TD
         
         Dashboard["Dashboard UI (Live Gauges & HUD)"] --> SocketClient
         Dashboard --> RestAPI
+        InsightWidget["InsightWidget (1-Click Actions & Data Proof)"] --> RestAPI
+        InsightWidget --> Dashboard
 
         PresetsManager["Plant Presets Manager"] --> RestAPI
         PumpControls["Manual Pump Controls & Priming"] --> RestAPI
         SettingsUI["System Config & Calibrations"] --> RestAPI
-        HistoryUI["Historical Analytics & Charts"] --> RestAPI
+        HistoryUI["Historical Charts & DataLog"] --> RestAPI
     end
 ```
 
@@ -85,7 +89,7 @@ graph TD
 
 ## 2. Hardware & Firmware Abstraction Layer (HAL)
 
-All physical hardware interactions are encapsulated within [`backend/hal.py`](file:///E:/Hydroagrix%20Ai/Ai%20Dosing%20Unit/backend/hal.py). On non-Raspberry Pi environments, HAL falls back to stub mode gracefully.
+All physical hardware interactions are encapsulated within [`backend/hal.py`](backend/hal.py). On non-Raspberry Pi environments, HAL falls back to stub mode gracefully.
 
 ### 2.1 Analog Sensing (I2C SMBus)
 - **ADC Address**: `0x04` on I2C Bus 1 via custom `ManualADC` class.
@@ -114,18 +118,22 @@ The backend is built using Flask, Flask-SocketIO, and SQLAlchemy running on Pyth
 
 ### 3.1 Core Daemons & Threads (`backend/main.py`)
 1. **`fetch_loop`** (500ms): Reads sensors, applies temperature compensation and calibration formulas, emits live `telemetry_update` Socket.IO events, and triggers `check_and_adjust_sensors()`.
-2. **`aggregation_loop`** (10 minutes): Averages in-memory telemetry buffers (`live_ph_data`, `live_tds_data`, `live_th_data`) and commits 10-minute historical records to SQLite.
+2. **`aggregation_loop`** (10 minutes): Averages in-memory telemetry buffers (`live_ph_data`, `live_tds_data`, `live_th_data`) while excluding `is_drain_cycle=True` samples, and commits 10-minute historical records to SQLite.
 3. **`daily_digest_loop`** (30s check, triggered at 02:00 AM / 08:00 AM IST):
    - **02:00 AM**: Generates daily timelapse video, prunes database logs older than 30 days, and deletes photo JPEGs older than 30 days (`prune_old_photos`).
-   - **08:00 AM**: Generates and emails the daily agricultural digest report.
+   - **08:00 AM**: Generates and emails the daily agricultural digest report including past-24h proactive insights with `[Data: ...]` proof snippets and active EC trial status.
 4. **`process_email_backlog_items`** (60s loop): Processes pending emails in `EmailBacklog`. Connection errors break the loop to retry later, while un-deliverable recipient errors skip/delete the item to prevent queue stalls.
 5. **`camera_worker`**: Single-instance background task capturing USB camera frames (`/dev/video0`) at ~20 fps, encoding JPEGs, and streaming base64 frames over Socket.IO when web clients request live video.
+6. **`InsightEngine`** (15-minute loop): Evaluates finite non-archived sensor windows, tank depletion forecasts, abnormal 24h acid/base usage, auto-resolution, and autonomous/manual `EcTrial` lifecycles.
+7. **`start_daily_photo_monitor`** (`camera_ml.py`): Captures daily photos independently from ML analysis so daily images are unaffected by inference errors or scheduling.
 
 ### 3.2 Key Backend Modules
-- **`routes.py`**: Declares all REST API endpoints (`/sensor/limits`, `/pump/<id>/start`, `/set_active_plant`, etc.).
-- **`sensors.py`**: Manages piecewise linear calibration for pH (`ph_calibration.json`) and EC (`ec_calibration.json`) with Nernst temperature compensation.
-- **`dosing.py`**: Closed-loop adaptive dosing engine with **Dynamic Cross-Tank Dependency Lock** (prevents acidic nutrient dosing when pH is below dynamic target and pH UP is empty, and enforces 1:1 pair balance between Part A and Part B).
-- **`grow_cycle_helper.py`**: Single source of truth for calculating crop cycle progression day, active phase, next phase transition, and active target limits.
+- **`routes.py`**: Declares all REST API endpoints (`/sensor/limits`, `/pump/<id>/start`, `/api/insights/<id>/apply_action`, `/api/ec_trials`, `/set_active_plant`, etc.).
+- **`sensors.py`**: Manages piecewise linear calibration for pH (`ph_calibration.json`) and EC (`ec_calibration.json`) with Nernst temperature compensation and `CirculationPlateauTracker` / `CyclePatternDetector`.
+- **`dosing.py`**: Closed-loop adaptive dosing engine with 50/50 Nutrient A+B splitting, Nutrient-Coupled pH Down Pre-Compensation, `ph_dosed_this_cycle` EC resampling, active auto `EcTrial` overlays, and **Dynamic Cross-Tank Dependency Lock**.
+- **`insight_engine.py`**: Proactive trend alerting with false-positive filtering, tank depletion forecasts, auto-resolution, structured `reasoning`/`evidence` logging, and EC hit-and-trial management.
+- **`train_vision.py`**: Offline YOLO dataset builder (`prepare_yolo_dataset`) and universal model trainer (`train_universal_model`) fed by the bright-frame dataset manifest.
+- **`grow_cycle_helper.py`**: Single source of truth for calculating crop cycle progression day, active phase, next phase transition, and schedule-owned active target limits.
 
 ---
 
@@ -136,10 +144,12 @@ The frontend is a modern Single Page Application (SPA) built with React, Vite, a
 ### 4.1 Main Structure & State
 - **`main.jsx` & `App.jsx`**: Main application shell with dynamic tab navigation.
 - **`socket.js`**: Exports a single, singleton Socket.IO connection instance (`io(socketUrl)`) to prevent socket flooding.
-- **`Dashboard.jsx`**: Main monitoring view containing live parameter gauges, grow cycle banners, manual pump widgets, and live video stream.
-- **`PlantPresets.jsx`**: Plant crop manager allowing users to select preset crops (Tomatoes, Lettuce, Basil, etc.), modify phase schedules, or create custom presets.
-- **`Settings.jsx`**: System configuration panel for reservoir volumes, pump flow rates, email alert targets, and sensor limits.
-- **`History.jsx`**: Interactive historical charting for pH, EC, water/air temperature, and pump runtime logs.
+- **`Dashboard.jsx`**: Main monitoring view containing live parameter gauges, grow cycle banners, manual pump widgets, actionable `InsightWidget`, and live video stream.
+- **`InsightWidget.jsx`**: Glassmorphism banner supporting 1-click actions (apply EC trial, reset pump fault, post-trial **Keep / Increase / Decrease** buttons, `/pump?focus=ec` deep-link) and a collapsible **Show Data Proof / Hide Data Proof** panel showing reasoning and evidence badges.
+- **`PlantPresets.jsx`**: Plant crop manager allowing users to select preset crops (including Green Chilli, Tomatoes, Lettuce, Basil, etc.), modify phase schedules, or create custom presets.
+- **`Pump.jsx`**: Manual pump control, fault reset, and target limit editor (supports `?focus=ec` deep-link highlighting `#ec-limits-section`).
+- **`Settings.jsx`**: System configuration panel for reservoir volumes, bidirectional `mL/min` ↔ `mL/s` pump flow rates, email alert targets, and sensor calibrations.
+- **`History.jsx` & `DataLog.jsx`**: Interactive historical charting for pH, EC, water/air temperature, CSV exports, and the unified System Data Log table.
 
 ---
 
@@ -188,9 +198,39 @@ erDiagram
     PumpLog {
         int id PK
         string pump_name
-        int duration
+        float duration
         string trigger_type
         datetime timestamp
+    }
+    ProactiveInsight {
+        int id PK
+        string rule_key
+        string severity
+        string title
+        text message
+        string action_type
+        text action_payload
+        boolean is_read
+        datetime created_at
+        datetime resolved_at
+    }
+    EcTrial {
+        int id PK
+        string mode
+        string status
+        float base_min_ec
+        float base_max_ec
+        float trial_min_ec
+        float trial_max_ec
+        float delta_ec
+        int trial_hours
+        float baseline_ec
+        float baseline_ph
+        text evidence_json
+        string outcome
+        text outcome_note
+        datetime started_at
+        datetime ends_at
     }
     SolutionTanks {
         int id PK
@@ -268,7 +308,13 @@ The system calculates fluid inventory for all 4 dosing bottles (`SolutionTanks`)
    - Mid-Dose Target Cutoff: _safe_pump_run() polls a stop_condition_fn every 0.1s.
      If pH reaches the target DURING the dose (5 consecutive confirmed readings),
      the pump stops early to prevent overshoot.
+   - Nutrient-Coupled pH Down Pre-Compensation: Checks nutrient_impact_tracker's
+     learned acidity coefficient; skips or reduces pH Down when planned nutrients
+     will already lower pH (PH_DOWN_SKIPPED_NUTRIENT_CREDIT / PH_DOWN_REDUCED_NUTRIENT_CREDIT).
 6. Nutrient (EC) Dosing AFTER pH is corrected:
+   - Live EC is re-sampled from live_tds_data ONLY when a pH pump actually ran
+     (ph_dosed_this_cycle == True), avoiding cancellation from single-sample noise.
+   - Active autonomous EcTrial rows are overlaid dynamically (ignoring expired rows).
    - Blocked if current pH is below the dynamic minimum (l_ph.min_value + 0.1 buffer
      when nutrient pH impact is known to be negative).
    - Cross-Tank Dependency Lock: If Tank 3 (pH UP) is empty AND pH is below minimum,
@@ -277,26 +323,30 @@ The system calculates fluid inventory for all 4 dosing bottles (`SolutionTanks`)
      Neither nutrient doses alone.
    - Nutrient pH Guard: Predicts the pH drop from the planned dose. If the predicted
      post-dose pH would fall below the minimum, the nutrient dose is skipped this cycle.
-   - Overshoot Fix: EC targets min + 20% of range, not midpoint.
+   - Overshoot Fix: EC targets min + 20% of range, splits total A+B volume 50/50
+     across Pump 1 and Pump 2 (no 2x double-dose), guards ec_range >= 0, and caps
+     per-cycle shift with eff_max_ec_shift = min(MAX_EC_SHIFT, max(0.1, ec_range * 0.5)).
    - Mid-Dose Target Cutoff: Same mechanism as pH — pump stops early if EC target reached.
 7. Calculate Required Dose Volume & Motor Runtime:
-   - Volume (mL) = Delta * Reservoir_Volume_L * Chemical_Factor (mL/L/unit)
+   - Total Volume (mL) = Delta * Reservoir_Volume_L * Chemical_Factor (mL/L/unit)
+   - EC per-pump volume = Total Volume (mL) / 2.0 (split evenly between Pump 1 and Pump 2)
    - Runtime (sec) = Volume (mL) / Pump_Flow_Rate_mL_per_sec
    - Enforce Min Runtime (min_dose_time_sec = 2.0s) & Max Ceiling (max_dose_time_sec = 300.0s)
    - Growers configure motor ratings in mL/min or mL/s via the Settings tab.
 8. Auto-Self-Calibration (_evaluate_last_dose):
    - After cooldown, compares actual sensor delta vs predicted delta.
-   - Updates dosing factors (nutrient_ml_per_l_per_ec, ph_up_ml_per_l_per_ph,
-     ph_down_ml_per_l_per_ph) using an EMA: new_factor = old * 0.8 + correction * 0.2.
+   - EC calibration requires actual_delta > 0.03 mS/cm, blends 70/30 with empirical factor,
+     dampens single-cycle swings to ±25%, and writes structured EventLog details_json
+     (including dampened_from_raw).
    - Calibration is DEFERRED during drain cycles to prevent corrupt factors from
      dry probe readings.
-   - Factor caps: EC [0.5, 50.0], pH UP/DOWN [0.1, 50.0].
+   - Factor caps: EC [0.5, 20.0], pH UP/DOWN [0.001, 5.0].
 ```
 
-### 6.2 Computer Vision Crop Stage Classifier (`backend/camera_ml.py`)
-- Every 24 hours, `plant_monitor_thread` captures a frame from the USB camera.
-- Computes the green leaf pixel ratio using the YOLO stage classifier or HSV color space fallback.
-- The detected stage is saved to the database and broadcasted as informational metadata (`ml_info` / `ml_stage`) over Socket.IO, while the scheduled grow cycle timeline retains strict precedence for active dosing limits.
+### 6.2 Decoupled Daily Photo & Advisory Computer Vision (`backend/camera_ml.py` & `train_vision.py`)
+- `start_daily_photo_monitor()` / `capture_daily_photo()` runs separately from ML analysis so daily photos are captured reliably.
+- Advisory HSV / YOLO analysis evaluates canopy coverage, yellowing, and universal stress labels, logging bright frames to `dataset_manifest.jsonl` for offline training via `backend/train_vision.py`.
+- The detected stage and health status are broadcasted as informational metadata (`ml_info` / `ml_stage`) over Socket.IO; scheduled grow cycle timelines retain strict precedence for active dosing limits.
 
 ### 6.3 Hardware Fault Detection & 1-Touch Farmer UX (`backend/dosing.py` & `routes.py`)
 - **Zero-Movement Detection**: If a pump runs but the sensor shows zero or negative response over 2 consecutive cycles (`HW_FAULT_THRESHOLD = 2`), the system autonomously concludes a physical hardware issue exists (empty tank, kinked hose, airlock, or worn pump head).
@@ -307,13 +357,19 @@ The system calculates fluid inventory for all 4 dosing bottles (`SolutionTanks`)
   - **One-Tap Reset**: Triggering any manual pump run, tapping **[ Prime Pumps ]** on the dashboard, or calling `POST /api/dosing/reset_faults` calls `reset_hw_fault()`, which immediately resets `failures=0` and un-suspends automated dosing.
   - **Automatic Self-Healing**: Once a pump runs and the sensor detects expected movement ($\Delta \text{pH} > 0$ or $\Delta \text{EC} > 0$), `_record_hw_success()` automatically clears the fault counter and logs `HARDWARE_FAULT_RESOLVED`.
 
-### 6.3 Periodic Interval Circulation Auto-Detection & Smart Context Alerts (`backend/sensors.py`)
-In circulating / flood-and-drain hydroponic setups, water periodically rotates into crop channels (e.g., 20 mins drain, 10 mins return), leaving the reservoir EC probe temporarily exposed to air (reading 0.3–0.5 mS/cm).
+### 6.4 Periodic Interval Circulation Auto-Detection & Smart Context Alerts (`backend/sensors.py`)
+In circulating / flood-and-drain hydroponic setups, water periodically rotates into crop channels, leaving the reservoir EC probe temporarily exposed to air (reading 0.3–0.5 mS/cm).
 
 - **Interval Verification Policy ("Never Keep the User in Darkness")**: To prevent masking real reservoir drops or broken probes, the system enforces a strict pattern detection policy (`CyclePatternDetector` inside `CirculationPlateauTracker`).
-  - **States**: `STATIC` (default single tank/DWC), `DETECTING_PATTERN` (first cycle observed), `CONFIRMED_PERIODIC` (validated recurring circulation), and `RETURN_TIMEOUT_FAULT` (probe dry $>35$ mins).
-  - **Confirmation Math**: Requires $\ge 2$ recurring cycles with timing variance $\le 35\%$ ($|d_1 - d_2|/\max(d_1, d_2) \le 0.35$), realistic drain duration ($180\text{s} \le T_{\text{drain}} \le 2700\text{s}$), and return EC matching prior plateau ($\pm 0.40\text{ mS/cm}$).
+  - **States**: `STATIC` (default single tank/DWC), `DETECTING_PATTERN` (first cycle observed), `CONFIRMED_PERIODIC` (validated recurring circulation), and `RETURN_TIMEOUT_FAULT` (probe dry $>35$ mins / `max_drain_timeout_sec=2100`).
+  - **Adaptive Confirmation Math**: Requires $\ge 2$ recurring cycles with timing variance $\le 50\%$ (`variance_tolerance=0.50`), adaptive minimum drain duration (`min_drain_sec=15.0` up to 2700s), and return EC matching prior plateau ($\pm 0.40\text{ mS/cm}$).
   - In unconfirmed `STATIC` mode, sensor drops are exposed directly as `LOW_EC_ALERT` without faking a held plateau.
+
+### 6.5 Proactive Insights & EC Hit-and-Trial Engine (`backend/insight_engine.py`)
+- **False-Positive Filtering**: Filters `HUNGRY_PLANTS` against active drain cycles, recent pump logs (90m, `duration > 0`), and sudden top-off step drops (`>= 0.35 mS/cm` in 2h), ignoring `NaN`, `inf`, `0.0`, out-of-range, and archived rows.
+- **Tank Depletion & Abnormal Usage**: Matches exact `Pump {id} (` names (never collides `Pump 10` with `Pump 1`), warns at `<= 2` days remaining, flags empty tanks as `DANGER`, and detects `>= 50 mL` 24h acid/base usage with minimal pH movement.
+- **Autonomous & Manual EC Trials**: Autonomous mode requires 3 consecutive 15-min checks (~45 min) before overlaying a `+0.1 mS/cm` 24h `EcTrial` (max `+0.2` offset, `3.5` hard max; cancels on mode switch; reverts early on stuck-high EC or sustained post-settle pH drift). Manual mode provides 1-click apply and post-trial `Keep` / `Increase +0.1` / `Decrease -0.1` evaluation against live `SensorLimits`.
+- **Reasoning & Audit Proof**: Every insight, trial, and `EventLog` entry records structured `reasoning` and `evidence`/`details_json`, surfaced via `InsightWidget`'s collapsible **Show Data Proof** panel and `[Data: ...]` snippets in the 8:00 AM Daily Digest.
 - **Settle Delay**: When water returns to the reservoir, requires 20 consecutive readings (10 seconds) within 0.3 mS/cm of the plateau before marking the reading as stable (`is_stable_plateau = True`).
 - **Dosing Lock & Adaptive Calibration Safety**:
   - `check_and_adjust_sensors()` locks out dosing during drain cycles (`is_drain_cycle == True`).
@@ -345,6 +401,14 @@ In circulating / flood-and-drain hydroponic setups, water periodically rotates i
 | `/set_active_plant` | `POST` | Starts a new growth cycle for named preset. Payload: `{"plant_name": "Tomatoes"}`. |
 | `/complete_cycle` | `POST` | Completes active growth cycle and triggers background report generation. |
 | `/api/pumps/prime` | `POST` | Primes nutrient pumps 1 & 2 for 5 seconds in a background thread. |
+| `/pump/status` | `GET` | Returns live pump states and real-time `fault_status`. |
+| `/api/dosing/reset_faults` | `POST` | Resets hardware fault counters and un-suspends pumps immediately. |
+| `/get_tank_levels` | `GET` | Returns solution tank volumes/capacities (with `db_cache` lock fallback). |
+| `/refill_tank` | `POST` | Resets a solution tank to full capacity and clears empty-tank lockout. |
+| `/api/insights/active` | `GET` | Returns unread proactive insights with parsed `action_payload` (`reasoning` + `evidence`). |
+| `/api/insights/<id>/dismiss` | `POST` | Marks an active proactive insight as read. |
+| `/api/insights/<id>/apply_action` | `POST` | Executes validated 1-click insight action (`RESET_FAULT`, `SUGGEST_EC_TRIAL`, `EVALUATE_EC_TRIAL`) with audit logging. |
+| `/api/ec_trials` | `GET` | Returns active and recent EC hit-and-trial experiments with parsed `evidence`. |
 
 ### 7.2 Socket.IO Events
 
@@ -361,8 +425,8 @@ In circulating / flood-and-drain hydroponic setups, water periodically rotates i
 ### 8.1 Local Environment Setup
 ```bash
 # 1. Clone repository
-git clone https://github.com/CyberShadowSensei/hydroagrix-ai-dosing-controller.git
-cd hydroagrix-ai-dosing-controller
+git clone https://github.com/CyberShadowSensei/PRANA1-hydroagrix-ai-dosing-controller.git
+cd PRANA1-hydroagrix-ai-dosing-controller
 
 # 2. Setup Backend
 cd backend
@@ -377,17 +441,17 @@ npm install
 
 ### 8.2 Running the Full Automated Test Suite
 ```bash
-# Run backend pytest suite (211 unit, edge-case, integration & stress tests)
+# Run backend pytest suite (331 unit, edge-case, integration & stress tests)
 cd backend
 python -m pytest -v --tb=short -p no:cacheprovider
 
-# Run frontend vitest suite (31 component, store, & UI tests)
+# Run frontend vitest suite (59 tests across 16 test files)
 cd ../frontend
-npm test
+npx vitest run
 ```
 
 ### 8.3 Hardware Deployment (reTerminal / Raspberry Pi)
-Automated target deployment is managed via [`deploy_full.ps1`](file:///E:/Hydroagrix%20Ai/Ai%20Dosing%20Unit/deploy_full.ps1) (full application release) and [`deploy_quick.ps1`](file:///E:/Hydroagrix%20Ai/Ai%20Dosing%20Unit/deploy_quick.ps1) (fast backend hot-patch).
+Automated target deployment is managed via [`deploy_full.ps1`](deploy_full.ps1) (full application release) and [`deploy_quick.ps1`](deploy_quick.ps1) (fast backend hot-patch).
 
 Services are managed on the Linux target using `systemd`:
 ```bash
