@@ -16,7 +16,8 @@ const avatars = [
  { id: 'tomato', name: 'Tomato', url: '/images/tomato.jpg' },
  { id: 'spinach', name: 'Spinach', url: '/images/spinach.jpg' },
  { id: 'lettuce', name: 'Lettuce', url: '/images/lettuce.jpg' },
- { id: 'tulsi_basil', name: 'Tulsi/Basil', url: '/images/tulsi_basil.jpg' }
+ { id: 'tulsi_basil', name: 'Tulsi/Basil', url: '/images/tulsi_basil.jpg' },
+ { id: 'green_chilli', name: 'Green Chilli', url: '/images/green_chilli.jpg' }
 ];
 
 export const STAGE_KEYS = ['Seedling', 'Vegetative', 'Harvesting'];
@@ -52,13 +53,16 @@ const getStageDefaults = (stagesInput, stageKey, fallbackKeys, defaultVal) => {
  min: raw?.ph?.min !== undefined ? raw.ph.min : defaultVal.ph.min,
  max: raw?.ph?.max !== undefined ? raw.ph.max : defaultVal.ph.max
  },
- duration_days: raw?.duration_days !== undefined ? raw.duration_days : defaultVal.duration_days
+ duration_days: raw?.duration_days !== undefined ? raw.duration_days : defaultVal.duration_days,
+ ...(raw?.buffer_days !== undefined ? { buffer_days: raw.buffer_days } : {})
  };
 };
 
 const PresetManagerModal = ({ isOpen, onClose, presetToEdit, onSave }) => {
  const defaultImageUrl = avatars[0].url; // Default to Leafy Green
 
+ const [thirdStageKey, setThirdStageKey] = useState('Harvesting');
+ const [validationError, setValidationError] = useState('');
  const [formData, setFormData] = useState({
  name: '',
  image_url: defaultImageUrl,
@@ -66,18 +70,26 @@ const PresetManagerModal = ({ isOpen, onClose, presetToEdit, onSave }) => {
  });
 
  useEffect(() => {
+ setValidationError('');
  if (presetToEdit) {
  const rawStages = presetToEdit.stages || presetToEdit.stages_json || {};
+ const detectedThirdKey = rawStages.Harvesting
+ ? 'Harvesting'
+ : rawStages.Maturity
+ ? 'Maturity'
+ : 'Harvesting';
+ setThirdStageKey(detectedThirdKey);
  setFormData({
  name: presetToEdit.name || '',
  image_url: presetToEdit.image || presetToEdit.image_url || defaultImageUrl,
  stages: {
  Seedling: getStageDefaults(rawStages, 'Seedling', ['Germination'], defaultStages.Seedling),
  Vegetative: getStageDefaults(rawStages, 'Vegetative', [], defaultStages.Vegetative),
- Harvesting: getStageDefaults(rawStages, 'Harvesting', ['Flowering', 'Maturity'], defaultStages.Harvesting)
+ Harvesting: getStageDefaults(rawStages, detectedThirdKey, ['Harvesting', 'Flowering', 'Maturity'], defaultStages.Harvesting)
  }
  });
  } else {
+ setThirdStageKey('Harvesting');
  setFormData({
  name: '',
  image_url: defaultImageUrl,
@@ -89,6 +101,7 @@ const PresetManagerModal = ({ isOpen, onClose, presetToEdit, onSave }) => {
  if (!isOpen) return null;
 
  const handleStageChange = (stage, parameter, bound, value) => {
+ setValidationError('');
  setFormData(prev => ({
  ...prev,
  stages: {
@@ -97,21 +110,44 @@ const PresetManagerModal = ({ isOpen, onClose, presetToEdit, onSave }) => {
  ...prev.stages[stage],
  [parameter]: {
  ...prev.stages[stage][parameter],
- [bound]: value === '' ? '' : parseFloat(value) || 0
+ [bound]: value
  }
  }
  }
  }));
  };
 
+ const handleStageBlur = (stage, parameter, bound) => {
+ setFormData(prev => {
+ const rawVal = prev.stages[stage]?.[parameter]?.[bound];
+ if (rawVal === '' || rawVal === null || rawVal === undefined) return prev;
+ const parsed = parseFloat(rawVal);
+ if (Number.isNaN(parsed)) return prev;
+ return {
+ ...prev,
+ stages: {
+ ...prev.stages,
+ [stage]: {
+ ...prev.stages[stage],
+ [parameter]: {
+ ...prev.stages[stage][parameter],
+ [bound]: parsed
+ }
+ }
+ }
+ };
+ });
+ };
+
  const handleDurationChange = (stage, value) => {
+ setValidationError('');
  setFormData(prev => ({
  ...prev,
  stages: {
  ...prev.stages,
  [stage]: {
  ...prev.stages[stage],
- duration_days: value === '' ? '' : parseInt(value, 10) || 0
+ duration_days: value
  }
  }
  }));
@@ -119,50 +155,66 @@ const PresetManagerModal = ({ isOpen, onClose, presetToEdit, onSave }) => {
 
  const handleSubmit = (e) => {
  e.preventDefault();
- const seedlingDuration = parseInt(formData.stages.Seedling.duration_days, 10) || 7;
- const vegDuration = parseInt(formData.stages.Vegetative.duration_days, 10) || 14;
- const harvestDuration = parseInt(formData.stages.Harvesting.duration_days, 10) || 30;
+ setValidationError('');
+
+ if (!formData.name || !formData.name.trim()) {
+ setValidationError('Plant name is required.');
+ return;
+ }
+
+ const parsedStages = {};
+ for (const stageKey of STAGE_KEYS) {
+ const st = formData.stages[stageKey];
+ const ecMin = parseFloat(st.ec.min);
+ const ecMax = parseFloat(st.ec.max);
+ const phMin = parseFloat(st.ph.min);
+ const phMax = parseFloat(st.ph.max);
+ const dur = parseInt(st.duration_days, 10);
+ const buf = st.buffer_days !== undefined && st.buffer_days !== '' ? parseInt(st.buffer_days, 10) : undefined;
+
+ if (Number.isNaN(ecMin) || Number.isNaN(ecMax) || ecMin < 0 || ecMax > 10 || ecMin > ecMax) {
+ setValidationError(`Invalid EC range for ${stageKey}: ensure 0 <= Min <= Max <= 10.`);
+ return;
+ }
+ if (Number.isNaN(phMin) || Number.isNaN(phMax) || phMin < 0 || phMax > 14 || phMin > phMax) {
+ setValidationError(`Invalid pH range for ${stageKey}: ensure 0 <= Min <= Max <= 14.`);
+ return;
+ }
+ if (Number.isNaN(dur) || dur < 0) {
+ setValidationError(`Invalid duration for ${stageKey}: duration must be a non-negative integer.`);
+ return;
+ }
+
+ parsedStages[stageKey] = {
+ ec: { min: ecMin, max: ecMax },
+ ph: { min: phMin, max: phMax },
+ duration_days: dur,
+ ...(buf !== undefined && !Number.isNaN(buf) && buf >= 0 ? { buffer_days: buf } : {})
+ };
+ }
+
+ const seedlingDuration = parsedStages.Seedling.duration_days;
+ const seedlingBuffer = parsedStages.Seedling.buffer_days || 0;
+ const vegDuration = parsedStages.Vegetative.duration_days;
+ const vegBuffer = parsedStages.Vegetative.buffer_days || 0;
 
  const payload = {
- name: formData.name,
+ name: formData.name.trim(),
  image_url: formData.image_url,
  image: formData.image_url,
+ ...(presetToEdit?.is_continuous_harvest !== undefined ? { is_continuous_harvest: presetToEdit.is_continuous_harvest } : {}),
  stages: {
  Seedling: {
- ec: {
- min: parseFloat(formData.stages.Seedling.ec.min) || 0,
- max: parseFloat(formData.stages.Seedling.ec.max) || 0
- },
- ph: {
- min: parseFloat(formData.stages.Seedling.ph.min) || 0,
- max: parseFloat(formData.stages.Seedling.ph.max) || 0
- },
- duration_days: seedlingDuration,
+ ...parsedStages.Seedling,
  start_day: 0
  },
  Vegetative: {
- ec: {
- min: parseFloat(formData.stages.Vegetative.ec.min) || 0,
- max: parseFloat(formData.stages.Vegetative.ec.max) || 0
+ ...parsedStages.Vegetative,
+ start_day: seedlingDuration + seedlingBuffer
  },
- ph: {
- min: parseFloat(formData.stages.Vegetative.ph.min) || 0,
- max: parseFloat(formData.stages.Vegetative.ph.max) || 0
- },
- duration_days: vegDuration,
- start_day: seedlingDuration
- },
- Harvesting: {
- ec: {
- min: parseFloat(formData.stages.Harvesting.ec.min) || 0,
- max: parseFloat(formData.stages.Harvesting.ec.max) || 0
- },
- ph: {
- min: parseFloat(formData.stages.Harvesting.ph.min) || 0,
- max: parseFloat(formData.stages.Harvesting.ph.max) || 0
- },
- duration_days: harvestDuration,
- start_day: seedlingDuration + vegDuration
+ [thirdStageKey]: {
+ ...parsedStages.Harvesting,
+ start_day: seedlingDuration + seedlingBuffer + vegDuration + vegBuffer
  }
  }
  };
@@ -245,16 +297,18 @@ const PresetManagerModal = ({ isOpen, onClose, presetToEdit, onSave }) => {
  <label className="text-xs text-slate-400 font-bold tracking-wide">Nutrients (EC)</label>
  <div className="flex space-x-2">
  <input
- type="number" step="0.1" title={`${stage} Min EC`} aria-label={`${stage} Min EC`}
- value={formData.stages[stage]?.ec?.min ?? 0}
+ type="number" step="any" min="0" max="10" title={`${stage} Min EC`} aria-label={`${stage} Min EC`}
+ value={formData.stages[stage]?.ec?.min ?? ''}
  onChange={e => handleStageChange(stage, 'ec', 'min', e.target.value)}
+ onBlur={() => handleStageBlur(stage, 'ec', 'min')}
  className="w-1/2 bg-slate-900 border border-slate-700 rounded-lg p-2 text-white outline-none focus:border-emerald-500"
  />
  <span className="text-slate-500 flex items-center">-</span>
  <input
- type="number" step="0.1" title={`${stage} Max EC`} aria-label={`${stage} Max EC`}
- value={formData.stages[stage]?.ec?.max ?? 0}
+ type="number" step="any" min="0" max="10" title={`${stage} Max EC`} aria-label={`${stage} Max EC`}
+ value={formData.stages[stage]?.ec?.max ?? ''}
  onChange={e => handleStageChange(stage, 'ec', 'max', e.target.value)}
+ onBlur={() => handleStageBlur(stage, 'ec', 'max')}
  className="w-1/2 bg-slate-900 border border-slate-700 rounded-lg p-2 text-white outline-none focus:border-emerald-500"
  />
  </div>
@@ -265,16 +319,18 @@ const PresetManagerModal = ({ isOpen, onClose, presetToEdit, onSave }) => {
  <label className="text-xs text-slate-400 font-bold tracking-wide">Acidity (pH)</label>
  <div className="flex space-x-2">
  <input
- type="number" step="0.1" title={`${stage} Min pH`} aria-label={`${stage} Min pH`}
- value={formData.stages[stage]?.ph?.min ?? 0}
+ type="number" step="any" min="0" max="14" title={`${stage} Min pH`} aria-label={`${stage} Min pH`}
+ value={formData.stages[stage]?.ph?.min ?? ''}
  onChange={e => handleStageChange(stage, 'ph', 'min', e.target.value)}
+ onBlur={() => handleStageBlur(stage, 'ph', 'min')}
  className="w-1/2 bg-slate-900 border border-slate-700 rounded-lg p-2 text-white outline-none focus:border-emerald-500"
  />
  <span className="text-slate-500 flex items-center">-</span>
  <input
- type="number" step="0.1" title={`${stage} Max pH`} aria-label={`${stage} Max pH`}
- value={formData.stages[stage]?.ph?.max ?? 0}
+ type="number" step="any" min="0" max="14" title={`${stage} Max pH`} aria-label={`${stage} Max pH`}
+ value={formData.stages[stage]?.ph?.max ?? ''}
  onChange={e => handleStageChange(stage, 'ph', 'max', e.target.value)}
+ onBlur={() => handleStageBlur(stage, 'ph', 'max')}
  className="w-1/2 bg-slate-900 border border-slate-700 rounded-lg p-2 text-white outline-none focus:border-emerald-500"
  />
  </div>
@@ -284,9 +340,9 @@ const PresetManagerModal = ({ isOpen, onClose, presetToEdit, onSave }) => {
  <div className="space-y-2">
  <label className="text-xs text-slate-400 font-bold tracking-wide">Phase Duration (Days)</label>
  <input
- type="number" min="1" step="1" title={`${stage} Duration (Days)`} aria-label={`${stage} Duration (Days)`}
+ type="number" min="0" step="1" title={`${stage} Duration (Days)`} aria-label={`${stage} Duration (Days)`}
  required
- value={formData.stages[stage]?.duration_days ?? 7}
+ value={formData.stages[stage]?.duration_days ?? ''}
  onChange={e => handleDurationChange(stage, e.target.value)}
  className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white outline-none focus:border-emerald-500"
  placeholder="Duration in days"
@@ -296,6 +352,11 @@ const PresetManagerModal = ({ isOpen, onClose, presetToEdit, onSave }) => {
  </div>
  ))}
  </div>
+ {validationError && (
+ <div role="alert" className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/40 text-rose-300 text-sm">
+ {validationError}
+ </div>
+ )}
  </form>
  </div>
 

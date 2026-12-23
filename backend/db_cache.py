@@ -10,17 +10,14 @@ _plant_status = {}
 _solution_tanks = {}
 _initialized = False
 
-def init_cache(app, db):
+def init_cache(app, db, force=False):
     global _initialized
-    # Guard: never re-initialise. Once populated, all updates go through the
-    # individual update_* functions. Re-running init clears live state and
-    # resets tank/limit data to the DB snapshot, discarding in-memory deltas.
-    if _initialized:
+    if _initialized and not force:
         return
     from models import SensorLimits, PlantStageStatus, SolutionTanks
     with app.app_context():
         with _lock:
-            if _initialized:  # Double-checked locking
+            if _initialized and not force:  # Double-checked locking
                 return
             try:
                 _sensor_limits.clear()
@@ -63,14 +60,15 @@ def get_sensor_limits():
         from config import app, db
         init_cache(app, db)
     with _lock:
-        return dict(_sensor_limits)
+        return {k: dict(v) for k, v in _sensor_limits.items()}
 
 def get_sensor_limit(sensor_type):
     if not _initialized:
         from config import app, db
         init_cache(app, db)
     with _lock:
-        return _sensor_limits.get(sensor_type)
+        val = _sensor_limits.get(sensor_type)
+        return dict(val) if val is not None else None
 
 def update_sensor_limit(sensor_type, min_val, max_val, active):
     with _lock:
@@ -99,14 +97,15 @@ def get_solution_tanks():
         from config import app, db
         init_cache(app, db)
     with _lock:
-        return dict(_solution_tanks)
+        return {k: dict(v) for k, v in _solution_tanks.items()}
 
 def get_solution_tank(tank_id):
     if not _initialized:
         from config import app, db
         init_cache(app, db)
     with _lock:
-        return _solution_tanks.get(tank_id)
+        val = _solution_tanks.get(tank_id)
+        return dict(val) if val is not None else None
 
 def update_solution_tank(tank_id, name, capacity_ml, current_volume_ml, last_alert_sent, consecutive_blocked_attempts=0, next_allowed_alert_time=0.0):
     with _lock:

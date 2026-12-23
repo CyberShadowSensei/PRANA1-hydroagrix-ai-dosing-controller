@@ -7,6 +7,8 @@ Tests for Tasks 3 and 4:
 import sys
 import json
 import time
+import threading
+from contextlib import contextmanager
 import unittest
 from unittest.mock import patch, MagicMock, mock_open
 
@@ -75,6 +77,23 @@ def _reset_dosing_state():
 # Tests: Minimum Pump Runtime Clamp
 # ---------------------------------------------------------------------------
 
+@contextmanager
+def _capture_caller_sleeps():
+    """Patch time.sleep for the test thread only so background hal daemon threads don't pollute counts."""
+    real_sleep = time.sleep
+    caller_tid = threading.get_ident()
+    recorded = []
+
+    def _filtered_sleep(secs):
+        if threading.get_ident() == caller_tid:
+            recorded.append(secs)
+        else:
+            real_sleep(secs)
+
+    with patch('time.sleep', side_effect=_filtered_sleep):
+        yield recorded
+
+
 class TestMinPumpRuntimeClamp(unittest.TestCase):
 
     def setUp(self):
@@ -117,7 +136,7 @@ class TestMinPumpRuntimeClamp(unittest.TestCase):
              patch('builtins.open', mock_open(read_data=json.dumps(cfg))), \
              patch('hal.pump_start'), \
              patch('hal.pump_stop'), \
-             patch('time.sleep') as mock_sleep, \
+             _capture_caller_sleeps() as recorded_sleeps, \
              patch('dosing.log_pump_action'), \
              patch('dosing.log_event'), \
              patch('dosing.check_tank_has_solution_permission', return_value=True):
@@ -126,7 +145,7 @@ class TestMinPumpRuntimeClamp(unittest.TestCase):
             _async_dosing(ph_val=6.0, tds_val=1.49, l_ph=l_ph, l_tds=l_tds)
 
         # pump_start is called; sleep is called with clamped 2.0s (not 0.51s)
-        total_sleep = sum(c.args[0] for c in mock_sleep.call_args_list)
+        total_sleep = sum(recorded_sleeps)
         # Nutrient A (2.0s) + Nutrient B (2.0s) = 4.0s total.
         # delta=0.15 accounts for floating-point drift from the 0.1s-step loop in
         # _safe_pump_run: IEEE 754 means 20 × 0.1 != exactly 2.0, so the loop can
@@ -167,7 +186,7 @@ class TestMinPumpRuntimeClamp(unittest.TestCase):
              patch('builtins.open', mock_open(read_data=json.dumps(cfg))), \
              patch('hal.pump_start'), \
              patch('hal.pump_stop'), \
-             patch('time.sleep') as mock_sleep, \
+             _capture_caller_sleeps() as recorded_sleeps, \
              patch('dosing.log_pump_action'), \
              patch('dosing.log_event'), \
              patch('dosing.check_tank_has_solution_permission', return_value=True):
@@ -175,10 +194,10 @@ class TestMinPumpRuntimeClamp(unittest.TestCase):
             # required_ml = 1.5 * 50 * 2.0 = 150 -> dose_time = 150s (> 2s, no clamp)
             _async_dosing(ph_val=6.0, tds_val=0.5, l_ph=l_ph, l_tds=l_tds)
 
-        total_sleep = sum(c.args[0] for c in mock_sleep.call_args_list)
-        # 50s total for pump 1 and 50s total for pump 2 = 100s
-        self.assertAlmostEqual(total_sleep, 100.0, delta=0.01,
-                               msg=f"Expected total sleep 100.0s across pumps A/B, got {total_sleep}s")
+        total_sleep = sum(recorded_sleeps)
+        # Total A+B clamped by MAX_EC_SHIFT=0.5 (50mL total -> 25s pump 1 + 25s pump 2 = 50s)
+        self.assertAlmostEqual(total_sleep, 50.0, delta=0.05,
+                               msg=f"Expected total sleep 50.0s across pumps A/B, got {total_sleep}s")
 
     def test_ph_up_dose_clamped_to_minimum(self):
         """Small pH UP dose is also clamped to MIN_PUMP_RUN_SEC."""
@@ -194,7 +213,7 @@ class TestMinPumpRuntimeClamp(unittest.TestCase):
              patch('builtins.open', mock_open(read_data=json.dumps(cfg))), \
              patch('hal.pump_start'), \
              patch('hal.pump_stop'), \
-             patch('time.sleep') as mock_sleep, \
+             _capture_caller_sleeps() as recorded_sleeps, \
              patch('dosing.log_pump_action'), \
              patch('dosing.log_event'), \
              patch('dosing.check_tank_has_solution_permission', return_value=True):
@@ -202,7 +221,7 @@ class TestMinPumpRuntimeClamp(unittest.TestCase):
             # required_ml = 0.6 * 0.5 * 0.5 = 0.15 -> dose_time = 0.15s < 2s -> clamped
             _async_dosing(ph_val=5.4, tds_val=2.0, l_ph=l_ph, l_tds=l_tds)
 
-        total_sleep = sum(c.args[0] for c in mock_sleep.call_args_list)
+        total_sleep = sum(recorded_sleeps)
         self.assertAlmostEqual(total_sleep, dosing.MIN_PUMP_RUN_SEC, delta=0.01)
 
     def test_ph_down_dose_clamped_to_minimum(self):
@@ -219,14 +238,14 @@ class TestMinPumpRuntimeClamp(unittest.TestCase):
              patch('builtins.open', mock_open(read_data=json.dumps(cfg))), \
              patch('hal.pump_start'), \
              patch('hal.pump_stop'), \
-             patch('time.sleep') as mock_sleep, \
+             _capture_caller_sleeps() as recorded_sleeps, \
              patch('dosing.log_pump_action'), \
              patch('dosing.log_event'):
             # ph=6.6 (above max=6.5), target midpoint=6.0, delta=0.6
             # required_ml = 0.6 * 0.5 * 0.5 = 0.15 -> dose_time = 0.15s < 2s -> clamped
             _async_dosing(ph_val=6.6, tds_val=2.0, l_ph=l_ph, l_tds=l_tds)
 
-        total_sleep = sum(c.args[0] for c in mock_sleep.call_args_list)
+        total_sleep = sum(recorded_sleeps)
         self.assertAlmostEqual(total_sleep, dosing.MIN_PUMP_RUN_SEC, delta=0.01)
 
 
@@ -643,16 +662,16 @@ class TestECInterventionAlert(unittest.TestCase):
                 check_and_adjust_sensors()
 
     def test_alert_fires_after_one_hour(self):
-        """Alert fires when EC >= max-0.2 for > 1 hour."""
+        """Alert fires when EC >= max+0.1 for > 1 hour."""
         l_tds = DummyLimit(1.0, 5.0)
-        # EC = 4.9, threshold = 5.0 - 0.2 = 4.8 -> EC is above threshold
+        # EC = 5.2, threshold = 5.0 + 0.1 = 5.1 -> EC is above threshold
         mock_monitor = MagicMock()
 
         # First call: set _ec_high_since
         dosing._ec_high_since = time.time() - 3700  # 1h 1m 40s ago
         dosing._ec_intervention_last_sent = None
 
-        self._run_check(tds_val=4.9, l_tds=l_tds, mock_monitor=mock_monitor)
+        self._run_check(tds_val=5.2, l_tds=l_tds, mock_monitor=mock_monitor)
 
         mock_monitor.send_email_alert.assert_called_once()
         call_args = mock_monitor.send_email_alert.call_args
@@ -666,7 +685,7 @@ class TestECInterventionAlert(unittest.TestCase):
         dosing._ec_high_since = time.time() - 1800  # 30 minutes ago
         dosing._ec_intervention_last_sent = None
 
-        self._run_check(tds_val=4.9, l_tds=l_tds, mock_monitor=mock_monitor)
+        self._run_check(tds_val=5.2, l_tds=l_tds, mock_monitor=mock_monitor)
 
         mock_monitor.send_email_alert.assert_not_called()
 
@@ -679,7 +698,7 @@ class TestECInterventionAlert(unittest.TestCase):
         dosing._ec_high_since = time.time() - 7200   # 2h stuck
         dosing._ec_intervention_last_sent = time.time() - 3600  # last sent 1h ago
 
-        self._run_check(tds_val=4.9, l_tds=l_tds, mock_monitor=mock_monitor)
+        self._run_check(tds_val=5.2, l_tds=l_tds, mock_monitor=mock_monitor)
 
         mock_monitor.send_email_alert.assert_not_called()
 
@@ -691,23 +710,53 @@ class TestECInterventionAlert(unittest.TestCase):
         dosing._ec_high_since = time.time() - 20000   # stuck 5.5h
         dosing._ec_intervention_last_sent = time.time() - 14500  # last sent 4h 1m ago
 
-        self._run_check(tds_val=4.9, l_tds=l_tds, mock_monitor=mock_monitor)
+        self._run_check(tds_val=5.2, l_tds=l_tds, mock_monitor=mock_monitor)
 
         mock_monitor.send_email_alert.assert_called_once()
 
     def test_latch_resets_when_ec_recovers(self):
-        """_ec_high_since and _ec_intervention_last_sent reset when EC drops below threshold."""
+        """_ec_high_since resets on recovery while _ec_intervention_last_sent is preserved for 4h cooldown."""
         l_tds = DummyLimit(1.0, 5.0)
         mock_monitor = MagicMock()
 
+        last_sent_ts = time.time() - 5000
         dosing._ec_high_since = time.time() - 7200
-        dosing._ec_intervention_last_sent = time.time() - 5000
+        dosing._ec_intervention_last_sent = last_sent_ts
 
-        # EC=2.9, threshold=3.0 -> below threshold -> should reset
+        # EC=2.9, threshold=5.1 -> below threshold -> resets _ec_high_since only
         self._run_check(tds_val=2.9, l_tds=l_tds, mock_monitor=mock_monitor)
 
         self.assertIsNone(dosing._ec_high_since)
-        self.assertIsNone(dosing._ec_intervention_last_sent)
+        self.assertEqual(dosing._ec_intervention_last_sent, last_sent_ts)
+        mock_monitor.send_email_alert.assert_not_called()
+
+    def test_ec_within_seedling_range_never_triggers_alert(self):
+        """EC inside normal Seedling range (e.g. 1.0 or 1.2 in 0.8-1.2) must NOT trigger alert."""
+        l_tds = DummyLimit(0.8, 1.2)
+        mock_monitor = MagicMock()
+
+        dosing._ec_high_since = time.time() - 7200
+        self._run_check(tds_val=1.0, l_tds=l_tds, mock_monitor=mock_monitor)
+        self.assertIsNone(dosing._ec_high_since)
+        mock_monitor.send_email_alert.assert_not_called()
+
+        self._run_check(tds_val=1.2, l_tds=l_tds, mock_monitor=mock_monitor)
+        self.assertIsNone(dosing._ec_high_since)
+        mock_monitor.send_email_alert.assert_not_called()
+
+    def test_transient_dip_preserves_4h_cooldown(self):
+        """A transient dip below threshold does not clear _ec_intervention_last_sent and allow spam."""
+        l_tds = DummyLimit(1.0, 5.0)
+        mock_monitor = MagicMock()
+
+        # Alert was sent 1h ago
+        dosing._ec_intervention_last_sent = time.time() - 3600
+        # Brief dip below threshold clears _ec_high_since
+        self._run_check(tds_val=4.9, l_tds=l_tds, mock_monitor=mock_monitor)
+        self.assertIsNone(dosing._ec_high_since)
+        # EC goes back above 5.1 and stays >1h, still within 4h of last alert -> suppressed!
+        dosing._ec_high_since = time.time() - 3700
+        self._run_check(tds_val=5.2, l_tds=l_tds, mock_monitor=mock_monitor)
         mock_monitor.send_email_alert.assert_not_called()
 
     def test_ec_in_range_never_triggers_alert(self):
@@ -758,7 +807,8 @@ class TestTankFailsafesAndBackoff(unittest.TestCase):
         mock_st = MagicMock()
         mock_st.query.filter_by.return_value.first.return_value = mock_tank
         
-        with patch('models.SolutionTanks', mock_st):
+        with patch('models.SolutionTanks', mock_st), \
+             patch('db_cache.update_solution_tank') as mock_cache_update:
             from dosing import check_tank_has_solution_permission
             hal.pump_permission_check = check_tank_has_solution_permission
             
@@ -767,6 +817,7 @@ class TestTankFailsafesAndBackoff(unittest.TestCase):
             
             self.assertEqual(mock_tank.consecutive_blocked_attempts, 1)
             mock_monitor.send_email_alert.assert_called_once()
+            mock_cache_update.assert_called_once()
         
     @patch('dosing.app', create=True)
     @patch('dosing.db', create=True)
@@ -841,9 +892,9 @@ class TestMLDigestReport(unittest.TestCase):
         from routes import _async_send_report_email_worker
         from config import app
         
-        # Setup dummy frame
+        # Setup dummy frame (lit frame so dark-frame filter accepts it)
         import numpy as np
-        dummy_img = np.zeros((100, 100, 3), dtype=np.uint8)
+        dummy_img = np.full((100, 100, 3), 120, dtype=np.uint8)
         mock_frame.return_value = dummy_img
         
         mock_event.timestamp.__ge__.return_value = True

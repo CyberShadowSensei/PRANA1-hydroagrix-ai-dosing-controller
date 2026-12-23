@@ -9,18 +9,35 @@ import PresetManagerModal from './PresetManagerModal';
 import PresetHistory from './PresetHistory';
 import socket from '../socket';
 
-export const ManageProgressModal = ({ isOpen, onClose, cycleStatus, plantStatus, onProgressUpdated }) => {
+export const ManageProgressModal = ({ isOpen, onClose, cycleStatus, plantStatus, activePreset, onProgressUpdated }) => {
  const [day, setDay] = useState(1);
  const [phase, setPhase] = useState('Seedling');
  const [isSubmitting, setIsSubmitting] = useState(false);
 
+ const rawStages = activePreset?.stages || activePreset?.stages_json || {};
+ const rawStageKeys = Object.keys(rawStages).filter(k => rawStages[k] && typeof rawStages[k] === 'object');
+ const sortedStageKeys = rawStageKeys.length > 0
+ ? [...rawStageKeys].sort((a, b) => (rawStages[a]?.start_day ?? 0) - (rawStages[b]?.start_day ?? 0))
+ : [];
+
+ const thirdPhaseFallback =
+ cycleStatus?.phase === 'Maturity' ||
+ plantStatus?.plant_stage === 'Maturity' ||
+ cycleStatus?.next_phase_name === 'Maturity'
+ ? 'Maturity'
+ : 'Harvesting';
+
+ const phaseOptions = sortedStageKeys.length >= 2
+ ? sortedStageKeys
+ : ['Seedling', 'Vegetative', thirdPhaseFallback];
+
  useEffect(() => {
  if (isOpen) {
  setDay(cycleStatus?.day !== undefined ? cycleStatus.day : 1);
- const initialPhase = cycleStatus?.phase || plantStatus?.plant_stage || 'Seedling';
- setPhase(['Seedling', 'Vegetative', 'Harvesting'].includes(initialPhase) ? initialPhase : 'Seedling');
+ const initialPhase = cycleStatus?.phase || plantStatus?.plant_stage || phaseOptions[0];
+ setPhase(phaseOptions.includes(initialPhase) ? initialPhase : phaseOptions[0]);
  }
- }, [isOpen, cycleStatus, plantStatus]);
+ }, [isOpen, cycleStatus, plantStatus, activePreset]);
 
  if (!isOpen) return null;
 
@@ -96,9 +113,9 @@ export const ManageProgressModal = ({ isOpen, onClose, cycleStatus, plantStatus,
  onChange={(e) => setPhase(e.target.value)}
  className="w-full bg-slate-950 border border-slate-800 rounded-lg py-2.5 px-4 text-white focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
  >
- <option value="Seedling">Seedling</option>
- <option value="Vegetative">Vegetative</option>
- <option value="Harvesting">Harvesting</option>
+ {phaseOptions.map(opt => (
+ <option key={opt} value={opt}>{opt}</option>
+ ))}
  </select>
  </div>
 
@@ -163,7 +180,7 @@ const PlantPresets = () => {
  method,
  data: presetData
  });
- if (response.status === 200) {
+ if (response.status === 200 || response.status === 201) {
  setIsModalOpen(false);
  setEditingPreset(null);
  fetchPresets();
@@ -172,6 +189,7 @@ const PlantPresets = () => {
  }
  } catch (e) {
  console.error(e);
+ alert(e.response?.data?.error || "Failed to save preset");
  }
  };
 
@@ -218,10 +236,24 @@ const PlantPresets = () => {
  const handleGrowCycleUpdate = (data) => {
  if (data) {
  setCycleStatus(data);
- // Sync the is_automatic toggle state from the event
- if (typeof data.is_automatic === 'boolean') {
- setIsAutomatic(data.is_automatic);
- setPlantStatus(prev => ({ ...prev, state: data.is_automatic }));
+ if (data.active === false) {
+ setIsAutomatic(false);
+ setPlantStatus({
+ plant_name: '',
+ plant_stage: 'Idle',
+ state: false
+ });
+ } else {
+ const nextAuto = typeof data.is_automatic === 'boolean' ? data.is_automatic : undefined;
+ if (nextAuto !== undefined) {
+ setIsAutomatic(nextAuto);
+ }
+ setPlantStatus(prev => ({
+ ...prev,
+ ...(data.plant_name !== undefined ? { plant_name: data.plant_name } : {}),
+ ...(data.phase && data.phase !== 'None' && data.phase !== 'Unknown' ? { plant_stage: data.phase } : {}),
+ ...(nextAuto !== undefined ? { state: nextAuto } : {})
+ }));
  }
  }
  };
@@ -254,11 +286,9 @@ const PlantPresets = () => {
  const endGrowCycle = async () => {
  try {
  setIsLoading(true);
- const [response, cycleRes] = await Promise.all([
- axios.post('/complete_cycle'),
- axios.get('/get_grow_cycle_status').catch(() => ({ data: null }))
- ]);
+ const response = await axios.post('/complete_cycle');
  if (response.status === 200) {
+ const cycleRes = await axios.get('/get_grow_cycle_status').catch(() => ({ data: null }));
  setPlantStatus({
  plant_name: '',
  plant_stage: '',
@@ -282,19 +312,16 @@ const PlantPresets = () => {
  setPlantStatus(prev => ({ ...prev, plant_name: plantName }));
 
  try {
- const [response, cycleRes] = await Promise.all([
- axios.post('/set_active_plant', { plant_name: plantName }),
- axios.get('/get_grow_cycle_status').catch(() => ({ data: null }))
- ]);
-
+ const response = await axios.post('/set_active_plant', { plant_name: plantName });
  if (response.status !== 200) {
  throw new Error('Failed to set active plant on the server.');
  }
 
+ const cycleRes = await axios.get('/get_grow_cycle_status').catch(() => ({ data: null }));
  // Re-sync with definitive state from server
  const data = response.data;
  setPlantStatus(data);
- setIsAutomatic(data.state);
+ setIsAutomatic(Boolean(data.state));
  setCycleStatus(cycleRes.data);
 
  } catch (error) {
@@ -307,13 +334,11 @@ const PlantPresets = () => {
  const deselectPlant = async () => {
  try {
  setIsLoading(true);
- const [response, cycleRes] = await Promise.all([
- axios.post('/set_active_plant', { plant_name: '' }),
- axios.get('/get_grow_cycle_status').catch(() => ({ data: null }))
- ]);
+ const response = await axios.post('/set_active_plant', { plant_name: '' });
  if (response.status === 200) {
+ const cycleRes = await axios.get('/get_grow_cycle_status').catch(() => ({ data: null }));
  setPlantStatus(response.data);
- setIsAutomatic(response.data.state);
+ setIsAutomatic(Boolean(response.data?.state));
  setCycleStatus(cycleRes.data);
  }
  } catch (error) {
@@ -634,6 +659,7 @@ const PlantPresets = () => {
  onClose={() => setIsManageProgressOpen(false)}
  cycleStatus={cycleStatus}
  plantStatus={plantStatus}
+ activePreset={plantCatalog.find(p => p.name === plantStatus?.plant_name)}
  onProgressUpdated={(newPlant, newCycle) => {
  if (newPlant) setPlantStatus(newPlant);
  if (newCycle) setCycleStatus(newCycle);

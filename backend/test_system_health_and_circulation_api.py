@@ -76,3 +76,10 @@ class TestSystemHealthAndCirculationAPI:
         assert metrics['is_drain_cycle'] is True
         assert metrics['plateau_ec'] == 2.4
         assert metrics['last_raw_ec'] == 0.4
+
+    def test_get_system_health_reads_hal_HARDWARE_AVAILABLE(self, client, monkeypatch):
+        monkeypatch.setattr(hal, "HARDWARE_AVAILABLE", True, raising=False)
+        res = client.get('/api/system_health')
+        assert res.status_code == 200
+        assert res.json['hardware']['is_hardware_available'] is True
+

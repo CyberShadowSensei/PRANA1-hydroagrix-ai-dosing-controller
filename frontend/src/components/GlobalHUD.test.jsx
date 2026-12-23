@@ -66,4 +66,13 @@ describe('GlobalHUD Component', () => {
  
  expect(screen.queryByText('OFFLINE')).not.toBeInTheDocument();
  });
+
+ it('unregisters scoped socket handlers on unmount', () => {
+ const { unmount } = render(<GlobalHUD />);
+ unmount();
+
+ expect(mockOff).toHaveBeenCalledWith('connect', expect.any(Function));
+ expect(mockOff).toHaveBeenCalledWith('disconnect', expect.any(Function));
+ expect(mockOff).toHaveBeenCalledWith('telemetry_update', expect.any(Function));
+ });
 });

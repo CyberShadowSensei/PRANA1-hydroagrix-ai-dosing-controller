@@ -127,6 +127,7 @@ const Dashboard = () => {
  const [currentPH, setCurrentPH] = useState({ value: 0, state: "Neutral", time: "N/A" });
  const [currentTDS, setCurrentTDS] = useState({ value: 0, time: "N/A" });
  const [isDrainCycle, setIsDrainCycle] = useState(false);
+ const [isStablePlateau, setIsStablePlateau] = useState(true);
  const [patternStatus, setPatternStatus] = useState('STATIC');
  const [tanks, setTanks] = useState([]);
 
@@ -145,7 +146,7 @@ const Dashboard = () => {
  const throttledSetTdsData = useThrottle(setTdsData, 1000);
  const throttledSetSensorData = useThrottle(setSensorData, 1000);
 
- const fetchTanks = async (signal) => {
+ const fetchTanks = useCallback(async (signal) => {
  try {
  const response = await axios.get(`/get_tank_levels?t=${new Date().getTime()}`, { signal });
  const tanksData = response.data.tanks || response.data || [];
@@ -157,22 +158,28 @@ const Dashboard = () => {
  console.error("Error fetching tank levels in Dashboard:", error);
  }
  }
- };
+ }, []);
 
- const fetchGrowCycleStatus = async (signal) => {
+ const fetchGrowCycleStatus = useCallback(async (signal) => {
  try {
  const response = await axios.get('/get_grow_cycle_status', { signal });
  setCycleStatus(response.data);
  setIsAutomatic(response.data.is_automatic === true || response.data.state === true);
- setIsDrainCycle(response.data.is_drain_cycle === true);
+ const nextDrain = response.data.is_drain_cycle === true;
+ setIsDrainCycle(nextDrain);
+ setIsStablePlateau(
+ response.data.is_stable_plateau !== undefined
+ ? Boolean(response.data.is_stable_plateau)
+ : !nextDrain
+ );
  } catch (error) {
  if (!axios.isCancel(error)) {
  console.error("Error fetching grow cycle status:", error);
  }
  }
- };
+ }, []);
 
- const fetchSensorLimits = async (signal) => {
+ const fetchSensorLimits = useCallback(async (signal) => {
  try {
  const response = await axios.get('/sensor/limits', { signal });
  // Store raw sensor limits keyed by type (ph, tds)
@@ -182,7 +189,7 @@ const Dashboard = () => {
  console.error("Error fetching sensor limits:", error);
  }
  }
- };
+ }, []);
 
  const handleToggleMode = async (targetMode) => {
  const originalState = isAutomatic;
@@ -193,7 +200,7 @@ const Dashboard = () => {
  if (response.status !== 200) {
  throw new Error('Failed to update mode on the server.');
  }
- await fetchGrowCycleStatus();
+ await Promise.all([fetchGrowCycleStatus(), fetchSensorLimits()]);
  } catch (error) {
  console.error('Error updating mode:', error);
  setIsAutomatic(originalState);
@@ -203,12 +210,13 @@ const Dashboard = () => {
  const getEffectiveLimits = (type) => {
  const limit = sensorLimits[type] || sensorLimits[type.toUpperCase()] || null;
  if (limit && limit.active === false) return null;
- if (limit) return limit;
  if (isAutomatic && cycleStatus?.limits) {
  const mapping = { ph: 'ph', tds: 'ec', temperature: 'temp' };
- return cycleStatus.limits[mapping[type]] || null;
+ if (cycleStatus.limits[mapping[type]]) {
+ return cycleStatus.limits[mapping[type]];
  }
- return null;
+ }
+ return limit;
  };
 
  // Re-computes instantly with complete situational awareness (tanks, drain cycles, cooldowns)
@@ -226,14 +234,14 @@ const Dashboard = () => {
  const tmp = sensorLimits.temperature || null;
 
  const phLimits = (ph && ph.active === false) ? null
- : ph ? ph
  : (isAutomatic && cycleStatus?.limits?.ph) ? cycleStatus.limits.ph
- : null;
+ : ph;
  const ecLimits = (tds && tds.active === false) ? null
- : tds ? tds
  : (isAutomatic && cycleStatus?.limits?.ec) ? cycleStatus.limits.ec
- : null;
- const tempLimits = (tmp && tmp.active !== false) ? tmp : null;
+ : tds;
+ const tempLimits = (tmp && tmp.active === false) ? null
+ : (isAutomatic && cycleStatus?.limits?.temp) ? cycleStatus.limits.temp
+ : tmp;
 
  const phaseName = cycleStatus?.phase || "active";
 
@@ -244,7 +252,9 @@ const Dashboard = () => {
  if (val < min) {
  if (tank3 && tank3.current_volume_ml <= 0) {
  warnings.push({
- message: `pH is low (${val} / target > ${min}), but automated correction is BLOCKED because Solution Tank 3 (pH UP) is empty. Please refill Tank 3.`,
+ message: isAutomatic
+ ? `pH is low (${val} / target > ${min}), but automated correction is BLOCKED because Solution Tank 3 (pH UP) is empty. Please refill Tank 3.`
+ : `pH is low (${val} / target > ${min}). Solution Tank 3 (pH UP) is empty — please refill Tank 3 before dosing.`,
  severity: 'red',
  });
  } else if (isAutomatic) {
@@ -261,7 +271,9 @@ const Dashboard = () => {
  } else if (val > max) {
  if (tank4 && tank4.current_volume_ml <= 0) {
  warnings.push({
- message: `pH is high (${val} / target < ${max}), but automated correction is BLOCKED because Solution Tank 4 (pH DOWN) is empty. Please refill Tank 4.`,
+ message: isAutomatic
+ ? `pH is high (${val} / target < ${max}), but automated correction is BLOCKED because Solution Tank 4 (pH DOWN) is empty. Please refill Tank 4.`
+ : `pH is high (${val} / target < ${max}). Solution Tank 4 (pH DOWN) is empty — please refill Tank 4 before dosing.`,
  severity: 'red',
  });
  } else if (isAutomatic) {
@@ -286,7 +298,9 @@ const Dashboard = () => {
  const nutrientEmpty = (tank1 && tank1.current_volume_ml <= 0) || (tank2 && tank2.current_volume_ml <= 0);
  if (nutrientEmpty) {
  warnings.push({
- message: `EC is low (${val} mS/cm / target > ${min} mS/cm), but automated dosing is BLOCKED because Solution Tank 1 (Nutrient A) or Tank 2 (Nutrient B) is empty. Please refill nutrient tanks.`,
+ message: isAutomatic
+ ? `EC is low (${val} mS/cm / target > ${min} mS/cm), but automated dosing is BLOCKED because Solution Tank 1 (Nutrient A) or Tank 2 (Nutrient B) is empty. Please refill nutrient tanks.`
+ : `EC is low (${val} mS/cm / target > ${min} mS/cm). Solution Tank 1 (Nutrient A) or Tank 2 (Nutrient B) is empty — please refill nutrient tanks before dosing.`,
  severity: 'red',
  });
  } else if (isAutomatic) {
@@ -440,7 +454,13 @@ const Dashboard = () => {
  const now = new Date().toLocaleString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
  if (data.is_drain_cycle !== undefined) {
- setIsDrainCycle(Boolean(data.is_drain_cycle));
+ const nextDrain = Boolean(data.is_drain_cycle);
+ setIsDrainCycle(nextDrain);
+ setIsStablePlateau(
+ data.is_stable_plateau !== undefined ? Boolean(data.is_stable_plateau) : !nextDrain
+ );
+ } else if (data.is_stable_plateau !== undefined) {
+ setIsStablePlateau(Boolean(data.is_stable_plateau));
  }
 
  if (data.pattern_status !== undefined) {
@@ -456,7 +476,9 @@ const Dashboard = () => {
  }
 
  if (data.ec !== null && data.ec !== undefined) {
- const displayVal = data.is_drain_cycle && data.effective_ec ? data.effective_ec : data.ec;
+ const displayVal = (data.is_drain_cycle && data.effective_ec !== null && data.effective_ec !== undefined)
+ ? data.effective_ec
+ : data.ec;
  setCurrentTDS({ value: displayVal, time: 'Live' });
  throttledSetTdsData(prev => {
  const withoutLive = prev.filter(p => !p.isLive);
@@ -488,7 +510,10 @@ const Dashboard = () => {
  };
 
  // Re-fetch grow cycle status whenever the backend signals a phase/day change.
- const handleCycleUpdated = () => fetchGrowCycleStatus();
+ const handleCycleUpdated = () => {
+ fetchGrowCycleStatus();
+ fetchSensorLimits();
+ };
  const handlePumpActivity = () => fetchTanks();
 
  socket.on('telemetry_update', handleTelemetry);
@@ -537,7 +562,7 @@ const Dashboard = () => {
  />
 
  <div className="mb-6">
- <CirculationBadge isDrainCycle={isDrainCycle} isStablePlateau={!isDrainCycle} plateauEc={currentTDS.value} />
+ <CirculationBadge isDrainCycle={isDrainCycle} isStablePlateau={isStablePlateau} plateauEc={currentTDS.value} />
  </div>
 
  <InsightWidget />

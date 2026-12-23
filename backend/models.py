@@ -142,7 +142,8 @@ class PlantStageStatus(db.Model):
             "id": self.id,
             "plant_name": self.plant_name,
             "plant_stage": self.plant_stage,
-            "state": self.state
+            "state": self.state,
+            "cycle_start_date": self.cycle_start_date.isoformat() if self.cycle_start_date else None
         }
 
 class PlantPreset(db.Model):
@@ -194,7 +195,7 @@ class PresetAuditLog(db.Model):
 class PumpLog(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     pump_name = db.Column(db.String(255), nullable=False)
-    duration = db.Column(db.Integer, nullable=False)
+    duration = db.Column(db.Float, nullable=False)
     trigger_type = db.Column(db.String(50), nullable=False)
     timestamp = db.Column(db.DateTime, default=db.func.current_timestamp(), index=True)
     archived = db.Column(db.Boolean, default=False)
@@ -334,20 +335,88 @@ class NutrientObservations(db.Model):
 class ProactiveInsight(db.Model):
     __tablename__ = 'proactive_insights'
     id = db.Column(db.Integer, primary_key=True)
+    rule_key = db.Column(db.String(64), nullable=True, index=True)
     severity = db.Column(db.String(20), nullable=False) # INFO, WARNING, DANGER
     title = db.Column(db.String(100), nullable=False)
     message = db.Column(db.Text, nullable=False)
+    action_type = db.Column(db.String(50), nullable=True)
+    action_payload = db.Column(db.Text, nullable=True)
     is_read = db.Column(db.Boolean, default=False)
+    resolved_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
 
     def to_json(self):
         ts_obj = self.created_at or datetime.utcnow()
         localized_date = ts_obj.replace(tzinfo=pytz.UTC).astimezone(DEFAULT_TIMEZONE)
+        payload = None
+        if self.action_payload:
+            try:
+                payload = json.loads(self.action_payload)
+            except Exception:
+                payload = None
+        resolved_str = None
+        if self.resolved_at:
+            resolved_str = self.resolved_at.replace(tzinfo=pytz.UTC).astimezone(DEFAULT_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S %Z')
         return {
             "id": self.id,
+            "rule_key": self.rule_key,
             "severity": self.severity,
             "title": self.title,
             "message": self.message,
+            "action_type": self.action_type,
+            "action_payload": payload,
             "is_read": self.is_read,
+            "resolved_at": resolved_str,
             "created_at": localized_date.strftime('%Y-%m-%d %H:%M:%S %Z')
+        }
+
+
+class EcTrial(db.Model):
+    __tablename__ = 'ec_trials'
+    id = db.Column(db.Integer, primary_key=True)
+    mode = db.Column(db.String(20), nullable=False)          # 'autonomous' or 'manual'
+    status = db.Column(db.String(20), nullable=False, default='active')  # 'active', 'completed', 'reverted', 'cancelled'
+    base_min_ec = db.Column(db.Float, nullable=False)
+    base_max_ec = db.Column(db.Float, nullable=False)
+    trial_min_ec = db.Column(db.Float, nullable=False)
+    trial_max_ec = db.Column(db.Float, nullable=False)
+    delta_ec = db.Column(db.Float, nullable=False)
+    trial_hours = db.Column(db.Integer, nullable=False, default=24)
+    baseline_ec = db.Column(db.Float, nullable=True)
+    baseline_ph = db.Column(db.Float, nullable=True)
+    outcome = db.Column(db.String(20), nullable=True)        # 'keep', 'increase', 'decrease', 'revert'
+    outcome_note = db.Column(db.Text, nullable=True)
+    evidence_json = db.Column(db.Text, nullable=True)
+    started_at = db.Column(db.DateTime, default=datetime.utcnow)
+    ends_at = db.Column(db.DateTime, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+    def to_json(self):
+        def _fmt(dt):
+            if not dt:
+                return None
+            return dt.replace(tzinfo=pytz.UTC).astimezone(DEFAULT_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S %Z')
+        evidence = None
+        if self.evidence_json:
+            try:
+                evidence = json.loads(self.evidence_json)
+            except Exception:
+                evidence = None
+        return {
+            "id": self.id,
+            "mode": self.mode,
+            "status": self.status,
+            "base_min_ec": self.base_min_ec,
+            "base_max_ec": self.base_max_ec,
+            "trial_min_ec": self.trial_min_ec,
+            "trial_max_ec": self.trial_max_ec,
+            "delta_ec": self.delta_ec,
+            "trial_hours": self.trial_hours,
+            "baseline_ec": self.baseline_ec,
+            "baseline_ph": self.baseline_ph,
+            "outcome": self.outcome,
+            "outcome_note": self.outcome_note,
+            "evidence": evidence,
+            "started_at": _fmt(self.started_at),
+            "ends_at": _fmt(self.ends_at),
         }

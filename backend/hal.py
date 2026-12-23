@@ -127,13 +127,15 @@ def initialize_hardware():
 
 # --- SENSOR ABSTRACTIONS ---
 _cached_water_temp = 25.0
+_water_temp_valid = False
 _cached_climate = (0, 25.0, "ERROR")
 
 def _poll_slow_sensors():
-    global _cached_water_temp, _cached_climate
+    global _cached_water_temp, _water_temp_valid, _cached_climate
     while True:
         # DS18B20 (Water Temp)
         device_file = _get_water_temp_device()
+        temp_updated = False
         if device_file:
             try:
                 with open(device_file, 'r') as f:
@@ -142,8 +144,12 @@ def _poll_slow_sensors():
                     equals_pos = lines[1].find('t=')
                     if equals_pos != -1:
                         _cached_water_temp = float(lines[1][equals_pos+2:]) / 1000.0
+                        _water_temp_valid = True
+                        temp_updated = True
             except Exception:
                 pass
+        if not temp_updated:
+            _water_temp_valid = False
 
         # DHT (Air Temp & Humidity)
         if dht_sensor:
@@ -162,9 +168,9 @@ def _poll_slow_sensors():
 threading.Thread(target=_poll_slow_sensors, daemon=True).start()
 
 def get_water_temp(fallback_temp=25.0):
-    global _cached_water_temp
+    global _cached_water_temp, _water_temp_valid
     # Return immediately (non-blocking)
-    if _cached_water_temp != 25.0:
+    if _water_temp_valid:
         return _cached_water_temp
     return fallback_temp
 
@@ -217,16 +223,17 @@ def _broadcast_pump_status():
         pass
 
 def pump_start(pump_id):
-    if not HARDWARE_AVAILABLE:
-        pump_status[pump_id] = "running"
-        _broadcast_pump_status()
-        return
+    pins = PUMP_PINS.get(pump_id)
+    if not pins:
+        return False
     if pump_permission_check is not None:
         if not pump_permission_check(pump_id):
             print(f"DEBUG HAL: Pump {pump_id} start blocked by safety check.")
-            return
-    pins = PUMP_PINS.get(pump_id)
-    if not pins: return
+            return False
+    if not HARDWARE_AVAILABLE:
+        pump_status[pump_id] = "running"
+        _broadcast_pump_status()
+        return True
     with pump_lock:
         try:
             GPIO.output(pins['in1'], GPIO.HIGH)
@@ -235,8 +242,10 @@ def pump_start(pump_id):
                 GPIO.output(pins['en'], GPIO.HIGH)
             pump_status[pump_id] = "running"
             print(f"DEBUG HAL: Pump {pump_id} started on BCM pins {pins['in1']}(HIGH) and {pins['in2']}(LOW). EN={pins.get('en')}")
+            return True
         except Exception as e:
             print(f"CRITICAL HAL ERROR: Failed to drive GPIO pins for Pump {pump_id}: {e}")
+            return False
         finally:
             _broadcast_pump_status()
 

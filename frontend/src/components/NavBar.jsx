@@ -10,6 +10,7 @@ import { HiExternalLink, HiMenu, HiX } from "react-icons/hi";
 const logoImage = '/images/logo.jpg';
 
 const NavBar = () => {
+ const location = useLocation();
  const [isOpen, setIsOpen] = useState(false);
  const toggleMenu = () => {
  setIsOpen(!isOpen);
@@ -23,6 +24,7 @@ const NavBar = () => {
  { to: "/tds", text: "EC" },
  { to: "/ph", text: "PH Level" },
  { to: "/history", text: "Sensor Report" },
+ { to: "/datalog", text: "Data Log" },
  { to: "/pump", text: "Pump" },
  { to: "/plant-presets", text: "Plant Presets" },
  { to: "/settings", text: "Settings" }

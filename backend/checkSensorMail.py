@@ -126,7 +126,7 @@ class SensorMonitor:
                     part['Content-Disposition'] = f'attachment; filename="{filename}"'
                     msg.attach(part)
             
-            with smtplib.SMTP(self.email_config['smtp_server'], self.email_config['smtp_port']) as server:
+            with smtplib.SMTP(self.email_config['smtp_server'], self.email_config['smtp_port'], timeout=15) as server:
                 server.starttls()
                 server.login(self.email_config['sender_email'], self.email_config['sender_password'])
                 server.send_message(msg, to_addrs=recipients)
@@ -140,8 +140,13 @@ class SensorMonitor:
             return False, str(e)
 
     def send_email_alert(self, sensor_name, error_message, severity="DANGER", bypass_cooldown=False):
-        """Send email notification about sensor emergency"""
-        subject_text = f"[DANGER] Critical System Alert: {sensor_name.upper()} Out of Bounds" if severity == "DANGER" else f"[RECOVERY] System Alert Resolved: {sensor_name.upper()} Restored"
+        """Send email notification about sensor emergency, recovery, or informational notice."""
+        if severity == "DANGER":
+            subject_text = f"[DANGER] Critical System Alert: {sensor_name.upper()} Out of Bounds"
+        elif severity == "INFO":
+            subject_text = f"[INFO] System Notification: {sensor_name.upper()}"
+        else:
+            subject_text = f"[RECOVERY] System Alert Resolved: {sensor_name.upper()} Restored"
         recipients_raw = self.email_config.get('recipient_email') or self.email_config.get('receiver_email', '')
         recipients = [r.strip() for r in recipients_raw.replace(';', ',').split(',') if r.strip()]
         recipients_str = ", ".join(recipients)
@@ -149,7 +154,7 @@ class SensorMonitor:
         if self._is_dummy_config():
             print(f"[MAIL-STUB] {severity} Alert for {sensor_name}: {error_message} (Dummy credentials detected)")
             self._log_audit(subject_text, recipients_str, severity, "STUBBED", sensor_name)
-            return
+            return True
 
         try:
             current_time = datetime.now()
@@ -163,8 +168,8 @@ class SensorMonitor:
                         if (current_time - sensor_state['last_recovery_sent']).total_seconds() < 3600:
                             print(f"DEBUG: Email recovery alert for {sensor_name} skipped due to 1h recovery cooldown")
                             self._log_audit(subject_text, recipients_str, severity, "SKIPPED_COOLDOWN", sensor_name)
-                            return
-                elif sensor_state.get('last_notification'):
+                            return False
+                elif severity == "DANGER" and sensor_state.get('last_notification'):
                     consecutive = sensor_state.get('consecutive_alerts', 0)
                     if consecutive == 1:
                         cooldown_hours = 6
@@ -176,7 +181,7 @@ class SensorMonitor:
                     if (current_time - sensor_state['last_notification']).total_seconds() < cooldown_hours * 3600:
                         print(f"DEBUG: Email alert for {sensor_name} skipped due to {cooldown_hours}h cooldown")
                         self._log_audit(subject_text, recipients_str, severity, "SKIPPED_COOLDOWN", sensor_name)
-                        return
+                        return False
             
 
             from email.utils import formatdate, make_msgid
@@ -186,16 +191,21 @@ class SensorMonitor:
             msg['Message-ID'] = make_msgid()
             
             # Support multiple recipients
-            recipients_raw = self.email_config.get('recipient_email') or self.email_config.get('receiver_email', '')
-            recipients = [r.strip() for r in recipients_raw.replace(';', ',').split(',') if r.strip()]
-            msg['To'] = ", ".join(recipients)
+            msg['To'] = recipients_str
             
             from email.header import Header
             if severity == "DANGER":
-                subject_text = f"[DANGER] Critical System Alert: {sensor_name.upper()} Out of Bounds"
+                display_severity = "PROBLEM"
+                header_bg = "#dc2626"
+                alert_name = "CRITICAL ALERT"
+            elif severity == "INFO":
+                display_severity = "INFO"
+                header_bg = "#2563eb"
+                alert_name = "SYSTEM NOTIFICATION"
             else:
-                subject_text = f"[RECOVERY] System Alert Resolved: {sensor_name.upper()} Restored"
-            display_severity = "PROBLEM" if severity == "DANGER" else "FIXED"
+                display_severity = "FIXED"
+                header_bg = "#16a34a"
+                alert_name = "SYSTEM RESOLVED"
             msg['Subject'] = Header(subject_text, 'utf-8')
             
             # PLAIN TEXT FALLBACK (Crucial for spam filters)
@@ -210,14 +220,16 @@ class SensorMonitor:
             """
             if severity == "DANGER":
                 plain_text += "Immediate attention required. Sensor readings are outside safe operational bounds. Please inspect hardware and environment."
+            elif severity == "INFO":
+                plain_text += "Informational system notification."
             else:
                 plain_text += "System operation restored to normal parameters."
                 
             plain_text += "\n\nThis is an automated system message. Please do not reply."
 
             # HTML VERSION
-            header_bg = "#dc2626" if severity == "DANGER" else "#16a34a"
-            alert_name = "CRITICAL ALERT" if severity == "DANGER" else "SYSTEM RESOLVED"
+            import html as _html
+            safe_error_msg = _html.escape(str(error_message))
             
             html_body = f"""
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; background-color: #f8fafc; color: #334155; margin: 0; padding: 32px 16px; min-height: 100%;">
@@ -234,7 +246,7 @@ class SensorMonitor:
                             </tr>
                             <tr style="border-bottom: 1px solid #e2e8f0;">
                                 <td style="padding: 12px 8px; color: #64748b; font-weight: 600;">Message:</td>
-                                <td style="padding: 12px 8px; color: #0f172a; font-weight: 600;">{error_message}</td>
+                                <td style="padding: 12px 8px; color: #0f172a; font-weight: 600;">{safe_error_msg}</td>
                             </tr>
                             <tr style="border-bottom: 1px solid #e2e8f0;">
                                 <td style="padding: 12px 8px; color: #64748b; font-weight: 600;">Time (IST):</td>
@@ -244,7 +256,7 @@ class SensorMonitor:
             """
             
             if severity == "DANGER":
-                html_body += f"""
+                html_body += """
                         <div style="background-color: #fef2f2; border: 1px solid #fee2e2; border-left: 4px solid #ef4444; border-radius: 6px; padding: 16px; margin-bottom: 24px;">
                             <h4 style="margin: 0 0 6px 0; color: #991b1b; font-size: 14px; font-weight: 700;">Action Required</h4>
                             <p style="margin: 0; font-size: 13px; color: #991b1b; line-height: 1.5; opacity: 0.9;">
@@ -252,8 +264,17 @@ class SensorMonitor:
                             </p>
                         </div>
                 """
+            elif severity == "INFO":
+                html_body += """
+                        <div style="background-color: #eff6ff; border: 1px solid #dbeafe; border-left: 4px solid #2563eb; border-radius: 6px; padding: 16px; margin-bottom: 24px;">
+                            <h4 style="margin: 0 0 6px 0; color: #1e40af; font-size: 14px; font-weight: 700;">System Information</h4>
+                            <p style="margin: 0; font-size: 13px; color: #1e40af; line-height: 1.5; opacity: 0.9;">
+                                Informational system notification. No action required.
+                            </p>
+                        </div>
+                """
             else:
-                html_body += f"""
+                html_body += """
                         <div style="background-color: #f0fdf4; border: 1px solid #dcfce7; border-left: 4px solid #16a34a; border-radius: 6px; padding: 16px; margin-bottom: 24px;">
                             <h4 style="margin: 0 0 6px 0; color: #166534; font-size: 14px; font-weight: 700;">System Restored</h4>
                             <p style="margin: 0; font-size: 13px; color: #166534; line-height: 1.5; opacity: 0.9;">
@@ -272,8 +293,8 @@ class SensorMonitor:
             """
             
             alt_part = MIMEMultipart('alternative')
-            alt_part.attach(MIMEText(plain_text, 'plain'))
-            alt_part.attach(MIMEText(html_body, 'html'))
+            alt_part.attach(MIMEText(plain_text, 'plain', 'utf-8'))
+            alt_part.attach(MIMEText(html_body, 'html', 'utf-8'))
             msg.attach(alt_part)
             
             with smtplib.SMTP(self.email_config['smtp_server'], self.email_config['smtp_port'], timeout=15) as server:
@@ -281,7 +302,7 @@ class SensorMonitor:
                 server.login(self.email_config['sender_email'], self.email_config['sender_password'])
                 server.send_message(msg, to_addrs=recipients)
             
-            if sensor_state:
+            if sensor_state and severity in ("DANGER", "RECOVERY"):
                 sensor_state['last_notification'] = current_time
                 if severity == "DANGER":
                     sensor_state['consecutive_alerts'] = sensor_state.get('consecutive_alerts', 0) + 1
@@ -295,11 +316,13 @@ class SensorMonitor:
             
             print(f"EMAIL {severity} alert sent for {sensor_name}: {error_message}")
             self._log_audit(subject_text, recipients_str, severity, "SENT", sensor_name)
+            return True
         except Exception as e:
             print(f"Failed to send email alert: {str(e)}")
             self._log_audit(subject_text, recipients_str, severity, "FAILED", sensor_name, str(e))
             if severity == "DANGER":
                 self._add_to_backlog(subject_text, plain_text, html_body, recipients_str, "DANGER")
+            return False
 
     def _add_to_backlog(self, subject, body_text, body_html, recipients, alert_type):
         try:
@@ -454,9 +477,10 @@ class SensorMonitor:
             if abs_ok:
                 # Sensor recovered fully inside the deadband zone
                 msg = f"Sensor recovered! Current value: {value}"
-                self.send_email_alert(sensor_name, msg, "RECOVERY", bypass_cooldown=False)
-                self._log_to_db(f"{sensor_name.upper()}_RECOVERY", "RECOVERY", msg, {"value": value})
-                state['is_faulted'] = False
+                sent = self.send_email_alert(sensor_name, msg, "RECOVERY", bypass_cooldown=False)
+                if sent:
+                    self._log_to_db(f"{sensor_name.upper()}_RECOVERY", "RECOVERY", msg, {"value": value})
+                    state['is_faulted'] = False
 
         
         # Minor out-of-range (within user limits but outside monitoring range)?

@@ -10,6 +10,11 @@ sys.path.append(os.path.abspath(os.path.dirname(__file__)))
 import hal
 
 class TestHAL(unittest.TestCase):
+    def setUp(self):
+        hal._water_temp_valid = False
+        hal._cached_water_temp = 25.0
+        hal.pump_permission_check = None
+
     def test_dht11_config(self):
         """Verify DHT_TYPE is set to 11 (DHT11)."""
         self.assertEqual(hal.DHT_TYPE, "22")
@@ -35,6 +40,19 @@ class TestHAL(unittest.TestCase):
                     pass
             temp = hal.get_water_temp(25.0)
             self.assertEqual(temp, 23.125)
+
+    @patch('hal._get_water_temp_device')
+    def test_get_water_temp_exact_25_celsius(self, mock_get_device):
+        """Verify exact 25.0C sensor reading is NOT confused with fallback."""
+        mock_get_device.return_value = "/sys/bus/w1/devices/28-000000000000/w1_slave"
+        file_content = "72 01 4b 46 7f ff 0e 10 57 : crc=57 YES\n72 01 4b 46 7f ff 0e 10 57 t=25000\n"
+        with patch('builtins.open', mock_open(read_data=file_content)):
+            with patch('time.sleep', side_effect=Exception("StopLoop")):
+                try:
+                    hal._poll_slow_sensors()
+                except Exception:
+                    pass
+            self.assertEqual(hal.get_water_temp(20.0), 25.0)
 
     @patch('hal._get_water_temp_device')
     def test_get_water_temp_invalid_crc(self, mock_get_device):
@@ -219,10 +237,18 @@ class TestHAL(unittest.TestCase):
             self.assertEqual(hal.pump_status[1], "stopped")
 
             mock_gpio.reset_mock()
-            hal.pump_start(99)
+            self.assertFalse(hal.pump_start(99))
             mock_gpio.output.assert_not_called()
             hal.pump_stop(99)
             mock_gpio.output.assert_not_called()
+
+    def test_pump_start_return_values_and_permission_block(self):
+        """Verify pump_start returns True on success and False when blocked or invalid."""
+        with patch('hal.HARDWARE_AVAILABLE', False):
+            self.assertTrue(hal.pump_start(1))
+            self.assertFalse(hal.pump_start(99))
+            with patch('hal.pump_permission_check', return_value=False):
+                self.assertFalse(hal.pump_start(1))
 
     @patch('hal.GPIO')
     def test_emergency_stop_all_hardware_available(self, mock_gpio):

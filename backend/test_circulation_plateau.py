@@ -170,3 +170,136 @@ class TestDosingDrainCycleGate(unittest.TestCase):
         _evaluate_last_dose(current_tds=0.4, current_ph=6.0, config=config)
         self.assertIsNotNone(dosing._last_ec_prediction)
         self.assertEqual(config["nutrient_ml_per_l_per_ec"], 2.0)  # Unchanged
+
+    def test_seedling_low_ec_drain_cycle_detected(self):
+        tracker = CirculationPlateauTracker()
+        # Seedling reservoir at 0.95 mS/cm; normal dip to 0.80 should NOT trigger drain
+        tracker.process_reading(0.95, "OK")
+        res_normal = tracker.process_reading(0.80, "OK")
+        self.assertFalse(res_normal["is_drain_cycle"])
+
+        # Drain drop to 0.43 (0.52 delta < 0.6) MUST still detect drain cycle in low-EC Seedling range
+        res_drain = tracker.process_reading(0.43, "OK")
+        self.assertTrue(res_drain["is_drain_cycle"])
+        self.assertFalse(res_drain["is_stable_plateau"])
+
+    def test_default_ro_steady_ticks_survives_5_min_drain_cycle(self):
+        default_tracker = CirculationPlateauTracker()
+        self.assertGreaterEqual(default_tracker.ro_steady_ticks, 5400)
+        default_tracker.process_reading(1.0, "OK")
+        # 600 ticks (5 minutes at 0.5s polling) during drain must NOT reset plateau to 0.31
+        for _ in range(600):
+            res = default_tracker.process_reading(0.31, "OK")
+        self.assertTrue(res["is_drain_cycle"])
+        self.assertEqual(default_tracker.plateau_ec, 1.0)
+
+    def test_nan_and_inf_safety_in_tracker_and_calibrations(self):
+        import math
+        tracker = CirculationPlateauTracker()
+        tracker.process_reading(2.0, "OK")
+
+        res_nan = tracker.process_reading(float('nan'), "OK")
+        self.assertEqual(res_nan["value"], 0.0)
+        self.assertEqual(res_nan["status"], "ERROR")
+        self.assertTrue(res_nan["is_drain_cycle"])
+        self.assertEqual(tracker.plateau_ec, 2.0)
+
+        self.assertFalse(math.isnan(sensors.apply_ph_calibration(float('nan'), 25.0)))
+        self.assertEqual(sensors.apply_ph_calibration(float('nan'), 25.0), 0.0)
+        self.assertFalse(math.isnan(sensors.apply_ec_calibration(float('nan'), 25.0)))
+        self.assertEqual(sensors.apply_ec_calibration(float('nan'), 25.0), 0.0)
+
+    def test_multi_tick_drain_transition_does_not_drift_plateau_down(self):
+        tracker = CirculationPlateauTracker(drop_delta=0.6, settle_ticks=3)
+        tracker.process_reading(2.2, "OK")
+        # Multi-tick drain transition (>0.15 below plateau, before full drop threshold)
+        for transitional in [2.0, 1.85, 1.70, 1.65]:
+            tracker.process_reading(transitional, "OK")
+        self.assertEqual(tracker.plateau_ec, 2.2)
+
+    def test_zero_or_error_after_plateau_sets_is_drain_cycle(self):
+        tracker = CirculationPlateauTracker()
+        tracker.process_reading(2.2, "OK")
+        res = tracker.process_reading(0.0, "ERROR")
+        self.assertTrue(res["is_drain_cycle"])
+        self.assertFalse(res["is_stable_plateau"])
+
+    def test_drain_return_outside_band_does_not_pull_plateau_down(self):
+        tracker = CirculationPlateauTracker(drop_delta=0.6, settle_ticks=3)
+        tracker.process_reading(2.2, "OK")
+        tracker.process_reading(0.4, "OK")
+        # Return at 1.65 (outside reasonable band of 2.2 - max(0.25, 0.33) = 1.87)
+        for _ in range(3):
+            res = tracker.process_reading(1.65, "OK")
+        self.assertFalse(res["is_drain_cycle"])
+        self.assertEqual(tracker.plateau_ec, 2.2)
+
+    @patch('sensors.db')
+    @patch('sensors.app')
+    def test_log_event_always_calls_session_remove_in_finally(self, mock_app, mock_db):
+        sensors.log_event("TEST_OK", "INFO", "msg")
+        mock_db.session.remove.assert_called_once()
+
+        mock_db.reset_mock()
+        mock_db.session.commit.side_effect = RuntimeError("DB locked")
+        sensors.log_event("TEST_FAIL", "ERROR", "msg")
+        mock_db.session.rollback.assert_called_once()
+        mock_db.session.remove.assert_called_once()
+
+    def test_short_variable_drain_cycles_confirm_and_adapt_on_pump_change(self):
+        tracker = CirculationPlateauTracker(drop_delta=0.6, settle_ticks=5, ro_steady_ticks=10, max_drain_timeout_sec=30)
+        # 1. Fast setup (~75s and ~92s drain dips, matching real greenhouse cycles)
+        tracker.process_reading(1.4, "OK")
+        tracker.process_reading(0.5, "OK")
+        tracker.drain_start_time = time.time() - 92
+        for _ in range(5):
+            tracker.process_reading(1.4, "OK")
+        self.assertEqual(tracker.pattern_status, "DETECTING_PATTERN")
+
+        tracker.process_reading(0.5, "OK")
+        tracker.drain_start_time = time.time() - 75
+        for _ in range(5):
+            tracker.process_reading(1.4, "OK")
+        self.assertEqual(tracker.pattern_status, "CONFIRMED_PERIODIC")
+        self.assertAlmostEqual(tracker.learned_drain_sec, 83.5, delta=1.5)
+
+        # 2. Modification: swap pump/timer -> drains jump from ~83s to ~1200s
+        tracker.process_reading(0.5, "OK")
+        tracker.drain_start_time = time.time() - 1200
+        for _ in range(5):
+            tracker.process_reading(1.4, "OK")
+        # Drops to DETECTING_PATTERN for the 1 transition cycle
+        self.assertEqual(tracker.pattern_status, "DETECTING_PATTERN")
+
+        tracker.process_reading(0.5, "OK")
+        tracker.drain_start_time = time.time() - 1140
+        for _ in range(5):
+            tracker.process_reading(1.4, "OK")
+        self.assertEqual(tracker.pattern_status, "CONFIRMED_PERIODIC")
+        self.assertAlmostEqual(tracker.learned_drain_sec, 1170.0, delta=2.0)
+
+    def test_glitch_below_min_drain_sec_does_not_confirm_and_slow_setup_scales_timeout(self):
+        # Noise pulses (< 15s) must not confirm CONFIRMED_PERIODIC
+        tracker = CirculationPlateauTracker(drop_delta=0.6, settle_ticks=5, ro_steady_ticks=10, max_drain_timeout_sec=30)
+        tracker.process_reading(2.0, "OK")
+        for _ in range(2):
+            tracker.process_reading(0.4, "OK")
+            tracker.drain_start_time = time.time() - 5
+            for _ in range(5):
+                tracker.process_reading(2.0, "OK")
+        self.assertNotEqual(tracker.pattern_status, "CONFIRMED_PERIODIC")
+
+        # Slow flood-and-drain setup (e.g. 2400s cycles) scales effective_drain_timeout_sec safely
+        slow = CirculationPlateauTracker(drop_delta=0.6, settle_ticks=3, max_drain_timeout_sec=2100)
+        slow.process_reading(2.0, "OK")
+        for dur in (2400, 2460):
+            slow.process_reading(0.4, "OK")
+            slow.drain_start_time = time.time() - dur
+            for _ in range(3):
+                slow.process_reading(2.0, "OK")
+        self.assertEqual(slow.pattern_status, "CONFIRMED_PERIODIC")
+        self.assertGreaterEqual(slow.effective_drain_timeout_sec, 7200.0)
+        metrics = slow.get_metrics()
+        self.assertIn("learned_drain_sec", metrics)
+        self.assertIn("effective_drain_timeout_sec", metrics)
+

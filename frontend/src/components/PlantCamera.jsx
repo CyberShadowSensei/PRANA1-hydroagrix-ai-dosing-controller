@@ -20,24 +20,29 @@ const PlantCamera = () => {
  }, []);
 
  useEffect(() => {
- if (isLiveStreaming) {
- // Using singleton socket
+ if (!isLiveStreaming) return;
 
- socket.on('connect', () => console.log('SocketIO: Connected'));
- socket.on('camera_frame', (data) => setLiveStreamFrame(`data:image/jpeg;base64,${data.image}`));
- socket.on('connect_error', (err) => console.error('SocketIO Connection Error:', err));
- socket.on('disconnect', (reason) => console.log('SocketIO Disconnected:', reason));
+ // Using singleton socket
+ const handleConnect = () => console.log('SocketIO: Connected');
+ const handleCameraFrame = (data) => setLiveStreamFrame(`data:image/jpeg;base64,${data.image}`);
+ const handleConnectError = (err) => console.error('SocketIO Connection Error:', err);
+ const handleDisconnect = (reason) => console.log('SocketIO Disconnected:', reason);
+
+ socket.on('connect', handleConnect);
+ socket.on('camera_frame', handleCameraFrame);
+ socket.on('connect_error', handleConnectError);
+ socket.on('disconnect', handleDisconnect);
 
  // Request stream start from backend
  axios.post('/start_stream').catch(console.error);
- }
 
  return () => {
- socket.off('camera_frame');
- if (isLiveStreaming) {
+ socket.off('connect', handleConnect);
+ socket.off('camera_frame', handleCameraFrame);
+ socket.off('connect_error', handleConnectError);
+ socket.off('disconnect', handleDisconnect);
  axios.post('/stop_stream').catch(console.error);
  setLiveStreamFrame(null);
- }
  };
  }, [isLiveStreaming]);
 

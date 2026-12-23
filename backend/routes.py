@@ -14,14 +14,14 @@ import csv
 import glob
 import html
 
-from flask import request, jsonify, send_file, send_from_directory, abort, current_app
+from flask import request, jsonify, send_file, send_from_directory, abort, current_app, Response
 from config import app, db, socketio
 import hal
 from models import MoistureSensorData, TemperatureHumidityData, PhotoRecord, TDSData, PHData, SensorLimits, PlantStageStatus, PumpLog, PlantPreset, PresetAuditLog, EventLog, SolutionTanks, EmailAuditLog
 from reporting import generate_cycle_reports
 import grow_cycle_helper
 
-from sensors import live_ph_data, live_tds_data, live_th_data, fetch_ph, fetch_tds, fetch_th, sensor_monitor, log_event, circulation_tracker
+from sensors import live_ph_data, live_tds_data, live_th_data, fetch_ph, fetch_tds, fetch_th, sensor_monitor, log_event, circulation_tracker, IST
 import dosing
 from dosing import log_pump_action, check_and_adjust_sensors
 from camera_ml import PHOTO_DIRECTORY, set_stream_running, start_plant_monitor, generate_timelapse
@@ -51,16 +51,19 @@ def u_plant_status():
     if not s:
         s = PlantStageStatus(plant_name="", plant_stage="Idle", state=False)
         db.session.add(s)
-    if 'state' in request.json: 
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON payload."}), 400
+    if 'state' in data:
         if not s.plant_name:
             return jsonify({"error": "A growth cycle must be active to configure system mode."}), 400
-        s.state = request.json['state']
+        s.state = bool(data['state'])
         mode_str = "AUTONOMOUS" if s.state else "MANUAL"
         log_event("CONTROL_MODE_CHANGED", "INFO", f"System control mode set to: {mode_str}")
         print(f"INFO SYSTEM_MODE: Control mode set to {mode_str}")
         if s.state: start_plant_monitor()
     db.session.commit()
-    socketio.emit('grow_cycle_update', grow_cycle_helper.get_active_grow_cycle_details())
+    socketio.emit('grow_cycle_update', grow_cycle_helper.get_active_grow_cycle_details(force_refresh=True))
     return jsonify(s.to_json()), 200
 
 @app.route("/set_active_plant", methods=["POST"])
@@ -72,14 +75,17 @@ def s_active_plant():
         s = PlantStageStatus(plant_name="", plant_stage="Idle", state=False)
         db.session.add(s)
         
-    if 'plant_name' in request.json:
-        new_plant = request.json['plant_name']
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON payload."}), 400
+    if 'plant_name' in data:
+        new_plant = data['plant_name']
         if s.plant_name and s.plant_name != new_plant:
             if s.cycle_start_date:
                 threading.Thread(target=generate_cycle_report, args=("Interrupted",), daemon=True).start()
         s.plant_name = new_plant
         s.cycle_start_date = datetime.utcnow()
-        preset = PlantPreset.query.filter_by(name=new_plant).first()
+        preset = PlantPreset.query.filter_by(name=new_plant, is_hidden=False).first()
         if preset:
             try:
                 stages = json.loads(preset.stages_json)
@@ -89,10 +95,17 @@ def s_active_plant():
             except Exception:
                 pass
     db.session.commit()
-    socketio.emit('grow_cycle_update', grow_cycle_helper.get_active_grow_cycle_details())
+    socketio.emit('grow_cycle_update', grow_cycle_helper.get_active_grow_cycle_details(force_refresh=True))
     try:
-        from camera_ml import detect_plant_stage
-        threading.Thread(target=detect_plant_stage, daemon=True).start()
+        app_obj = current_app._get_current_object()
+        def _run_ml_bg():
+            try:
+                with app_obj.app_context():
+                    from camera_ml import detect_plant_stage
+                    detect_plant_stage()
+            except Exception as ml_err:
+                print(f"Error in background ML analysis: {ml_err}")
+        threading.Thread(target=_run_ml_bg, daemon=True).start()
     except Exception as e:
         print(f"Error triggering ML analysis: {e}")
     return jsonify(s.to_json()), 200
@@ -106,8 +119,10 @@ def complete_cycle():
         log_event("CYCLE_COMPLETED", "SYSTEM", f"Grow cycle for {s.plant_name} completed.")
         s.plant_name = ""
         s.plant_stage = "Idle"
+        s.state = False
+        s.cycle_start_date = None
         db.session.commit()
-        socketio.emit('grow_cycle_update', grow_cycle_helper.get_active_grow_cycle_details())
+        socketio.emit('grow_cycle_update', grow_cycle_helper.get_active_grow_cycle_details(force_refresh=True))
         return jsonify({"message": "Cycle completed successfully."}), 200
     return jsonify({"error": "No active cycle to complete."}), 400
 
@@ -176,12 +191,21 @@ def p_status():
 @app.route("/pump/<int:pump_id>/start", methods=["POST"])
 def start_p(pump_id):
     data = request.get_json(silent=True) or {}
-    d = data.get("duration", 5)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON payload"}), 400
+    try:
+        d = float(data.get("duration", 5))
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid duration"}), 400
+    if d <= 0:
+        return jsonify({"error": "Duration must be greater than 0"}), 400
     print(f"DEBUG ROUTES: /pump/{pump_id}/start hit with duration={d}")
     if pump_id in hal.PUMP_PINS:
         dosing.reset_hw_fault(pump_id)
         with hal.pump_lock:
-            hal.pump_start(pump_id)
+            started = hal.pump_start(pump_id)
+            if not started:
+                return jsonify({"error": f"Pump {pump_id} start blocked (tank empty or safety check failed)"}), 409
             print(f"DEBUG ROUTES: After pump_start, hal.pump_status = {hal.pump_status}")
             manual_pump_starts[pump_id] = {
                 "start_time": time.time(),
@@ -211,30 +235,47 @@ def stop_p(pump_id):
 @app.route("/pump/all/start", methods=["POST"])
 def start_all_pumps_route():
     try:
-        data = request.get_json() or {}; duration = data.get("duration", 5)
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"error": "Invalid JSON payload"}), 400
+        try:
+            duration = float(data.get("duration", 5))
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid duration"}), 400
+        if duration <= 0:
+            return jsonify({"error": "Duration must be greater than 0"}), 400
         dosing.reset_hw_fault()
+        started_any = False
         with hal.pump_lock:
             for pump_id in hal.PUMP_PINS:
-                hal.pump_start(pump_id)
-                manual_pump_starts[pump_id] = {
-                    "start_time": time.time(),
-                    "duration": duration,
-                    "trigger_type": "Manual (All)",
-                    "logged": False
-                }
-                threading.Thread(target=auto_stop_pump_monitored, args=(pump_id, duration), daemon=True).start()
+                if hal.pump_start(pump_id):
+                    started_any = True
+                    manual_pump_starts[pump_id] = {
+                        "start_time": time.time(),
+                        "duration": duration,
+                        "trigger_type": "Manual (All)",
+                        "logged": False
+                    }
+                    threading.Thread(target=auto_stop_pump_monitored, args=(pump_id, duration), daemon=True).start()
+        if not started_any:
+            return jsonify({"error": "All pumps blocked (tanks empty or safety check failed)"}), 409
         return jsonify({"message": "All pumps started", "status": "running", "auto_stop": duration}), 200
     except Exception as e: return jsonify({"message": str(e)}), 400
 
 def _prime_pumps_thread():
+    started_pumps = []
     try:
-        for pump_id in [1, 2]:
-            hal.pump_start(pump_id)
-        time.sleep(5)
+        with hal.pump_lock:
+            for pump_id in [1, 2]:
+                if hal.pump_start(pump_id):
+                    started_pumps.append(pump_id)
+        if started_pumps:
+            time.sleep(5)
     finally:
-        for pump_id in [1, 2]:
-            hal.pump_stop(pump_id)
-            log_pump_action(pump_id, 5.0, "Priming")
+        with hal.pump_lock:
+            for pump_id in started_pumps:
+                hal.pump_stop(pump_id)
+                log_pump_action(pump_id, 5.0, "Priming")
         dosing.is_priming_active = False
 
 @app.route("/api/pumps/prime", methods=["POST"])
@@ -285,10 +326,23 @@ def get_relay_status_fan():
 @app.route("/get-latest-photo", methods=["GET"])
 def get_latest_photo():
     try:
-        photos = sorted(glob.glob(os.path.join("captured_photos", "*.jpg")))
-        if not photos:
+        candidates = glob.glob(os.path.join(PHOTO_DIRECTORY, "daily_photo_*.jpg")) + glob.glob(os.path.join(PHOTO_DIRECTORY, "plant_stage_*.jpg"))
+        if not candidates:
+            candidates = glob.glob(os.path.join(PHOTO_DIRECTORY, "*.jpg"))
+        if not candidates:
             return jsonify({"error": "No photos found"}), 404
-        return send_file(photos[-1], mimetype='image/jpeg')
+        candidates.sort(key=os.path.getmtime, reverse=True)
+        selected = candidates[0]
+        try:
+            import cv2
+            for path in candidates[:20]:
+                img = cv2.imread(path)
+                if img is not None and img.mean() >= 10.0:
+                    selected = path
+                    break
+        except Exception:
+            pass
+        return send_file(selected, mimetype='image/jpeg')
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -397,7 +451,7 @@ def limits():
             result["active_plant"] = status.plant_name
             if status.state:
                 result["auto_mode"] = True
-                preset = PlantPreset.query.filter_by(name=status.plant_name).first()
+                preset = PlantPreset.query.filter_by(name=status.plant_name, is_hidden=False).first()
                 if preset and status.plant_stage:
                     try:
                         stage_limits = preset.get_stage_limits(status.plant_stage)
@@ -417,7 +471,7 @@ def limits():
         cycle = grow_cycle_helper.get_active_grow_cycle_details()
         result["autonomous_limits"] = cycle.get("limits", {}) if cycle and cycle.get("active") else {}
         return jsonify(result)
-    data = request.json
+    data = request.get_json(silent=True) or {}
     if not data or not isinstance(data, dict):
         return jsonify({"error": "Invalid request payload. Expected JSON dictionary."}), 400
 
@@ -462,9 +516,9 @@ def generate_pdf_report_bytes():
     elements = []
     styles = getSampleStyleSheet()
     elements.append(Paragraph("IoT Hydroponic System Status Report", styles['Title']))
-    ph = PHData.query.order_by(PHData.id.desc()).first()
-    tds = TDSData.query.order_by(TDSData.id.desc()).first()
-    th = TemperatureHumidityData.query.order_by(TemperatureHumidityData.id.desc()).first()
+    ph = PHData.query.filter_by(archived=False).order_by(PHData.id.desc()).first()
+    tds = TDSData.query.filter_by(archived=False).order_by(TDSData.id.desc()).first()
+    th = TemperatureHumidityData.query.filter_by(archived=False).order_by(TemperatureHumidityData.id.desc()).first()
     
     ph_val = f"{round(ph.ph_value, 2) if ph else 'N/A'}"
     ph_w_temp = f"{round(ph.water_temp, 1) if (ph and ph.water_temp is not None) else 'N/A'} C"
@@ -499,13 +553,25 @@ def dl_pdf():
 @app.route("/download_database_csv")
 def dl_csv():
     try:
-        from reporting import generate_cycle_report
-        def _run_report():
-            with app.app_context():
-                generate_cycle_report("Requested")
-        threading.Thread(target=_run_report, daemon=True).start()
-        return jsonify({"message": "CSV and PDF report will be emailed shortly."}), 200
-    except Exception as e: return str(e), 400
+        csv_buffer = io.StringIO()
+        writer = csv.writer(csv_buffer)
+        writer.writerow(["Type", "Timestamp", "Value 1", "Value 2", "Value 3"])
+        for d in PHData.query.filter_by(archived=False).order_by(PHData.timestamp.asc()).all():
+            ts = d.timestamp.strftime('%Y-%m-%d %H:%M:%S') if d.timestamp else ""
+            writer.writerow(["pH", ts, d.ph_value, d.water_temp, d.air_temp])
+        for d in TDSData.query.filter_by(archived=False).order_by(TDSData.date.asc()).all():
+            ts = d.date.strftime('%Y-%m-%d %H:%M:%S') if d.date else ""
+            writer.writerow(["EC", ts, d.tds_value, d.water_temp, d.air_temp])
+        for d in TemperatureHumidityData.query.filter_by(archived=False).order_by(TemperatureHumidityData.date.asc()).all():
+            ts = d.date.strftime('%Y-%m-%d %H:%M:%S') if d.date else ""
+            writer.writerow(["Temp/Hum", ts, d.temperature, d.humidity, ""])
+        return Response(
+            csv_buffer.getvalue(),
+            mimetype="text/csv",
+            headers={"Content-Disposition": "attachment; filename=hydroponics_data.csv"}
+        )
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 @app.route("/check_and_adjust_sensors", methods=["GET", "POST"])
 def ch_a(): check_and_adjust_sensors(); return jsonify({"message": "OK"}), 200
@@ -543,7 +609,10 @@ def get_tank_levels():
 
 @app.route("/refill_tank", methods=["POST"])
 def refill_tank():
-    tank_id = request.json.get("tank_id")
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON payload"}), 400
+    tank_id = data.get("tank_id")
     if not tank_id:
         return jsonify({"error": "tank_id required"}), 400
     tank = SolutionTanks.query.filter_by(tank_id=tank_id).first()
@@ -573,6 +642,64 @@ def refill_tank():
         return jsonify(tank.to_json()), 200
     return jsonify({"error": "tank not found"}), 404
 
+def _format_event_time_ist(ts):
+    """Convert naive UTC EventLog timestamps to local IST HH:MM string."""
+    if ts is None:
+        return "--:--"
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=pytz.UTC)
+    return ts.astimezone(IST).strftime('%H:%M')
+
+
+def _get_digest_sensor_readings(ph_rows=None, tds_rows=None):
+    """Return submerged pH/EC/Temp/Humidity readings, avoiding drain-cycle dry-probe dips."""
+    ph_rows = ph_rows or []
+    tds_rows = tds_rows or []
+
+    raw_ph = None
+    for d in reversed(live_ph_data):
+        if d.get("value") is not None and not d.get("is_drain_cycle") and d.get("status", "OK") == "OK":
+            raw_ph = d["value"]
+            break
+    if raw_ph is None:
+        if live_ph_data and live_ph_data[-1].get("is_drain_cycle") and ph_rows:
+            raw_ph = ph_rows[0].ph_value
+        elif live_ph_data:
+            raw_ph = live_ph_data[-1].get("value")
+        elif ph_rows:
+            raw_ph = ph_rows[0].ph_value
+
+    raw_tds = None
+    tds_note = ""
+    for d in reversed(live_tds_data):
+        if d.get("value") is not None and not d.get("is_drain_cycle") and d.get("status", "OK") == "OK":
+            raw_tds = d["value"]
+            break
+    if raw_tds is None:
+        if live_tds_data:
+            last_tds = live_tds_data[-1]
+            if last_tds.get("is_drain_cycle"):
+                eff = last_tds.get("effective_value")
+                raw_val = last_tds.get("value")
+                if eff is not None and eff != raw_val:
+                    raw_tds = eff
+                    tds_note = " (last submerged plateau; water cycle active)"
+                elif tds_rows:
+                    raw_tds = tds_rows[0].tds_value
+                    tds_note = " (last submerged avg; water cycle active)"
+                else:
+                    raw_tds = eff if eff is not None else raw_val
+                    tds_note = " (water cycle active)"
+            else:
+                raw_tds = last_tds.get("effective_value", last_tds.get("value"))
+        elif tds_rows:
+            raw_tds = tds_rows[0].tds_value
+
+    raw_t = live_th_data[-1]["t"] if live_th_data else None
+    raw_h = live_th_data[-1]["h"] if live_th_data else None
+    return raw_ph, raw_tds, tds_note, raw_t, raw_h
+
+
 def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
     with app_obj.app_context():
         try:
@@ -584,11 +711,13 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
             csv_buffer = io.StringIO()
             csv_writer = csv.writer(csv_buffer)
             csv_writer.writerow(["Type", "Timestamp", "Value 1", "Value 2", "Value 3"])
-            for d in PHData.query.order_by(PHData.id.desc()).limit(200).all():
+            ph_rows = PHData.query.filter_by(archived=False).order_by(PHData.id.desc()).limit(200).all()
+            for d in ph_rows:
                 csv_writer.writerow(["pH", d.timestamp.strftime('%Y-%m-%d %H:%M:%S'), d.ph_value, d.water_temp, d.air_temp])
-            for d in TDSData.query.order_by(TDSData.id.desc()).limit(200).all():
+            tds_rows = TDSData.query.filter_by(archived=False).order_by(TDSData.id.desc()).limit(200).all()
+            for d in tds_rows:
                 csv_writer.writerow(["EC", d.date.strftime('%Y-%m-%d %H:%M:%S'), d.tds_value, d.water_temp, d.air_temp])
-            for d in TemperatureHumidityData.query.order_by(TemperatureHumidityData.id.desc()).limit(200).all():
+            for d in TemperatureHumidityData.query.filter_by(archived=False).order_by(TemperatureHumidityData.id.desc()).limit(200).all():
                 csv_writer.writerow(["Temp/Hum", d.date.strftime('%Y-%m-%d %H:%M:%S'), d.temperature, d.humidity, ""])
             attachments["Hydroponics_Data.csv"] = csv_buffer.getvalue().encode('utf-8')
             
@@ -629,7 +758,7 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
                 events_html = "<div style='font-family: inherit; background-color: #f0fdf4; border: 1px solid #86efac; border-radius: 8px; padding: 16px; margin-bottom: 24px; color: #166534; font-size: 14px; line-height: 1.5;'>No abnormalities detected in the past 24 hours. The system is operating normally.</div>"
                 events_text = "No abnormalities detected in the past 24 hours."
             else:
-                # Group repeated warnings by category & message pattern to prevent email clutter
+                # Group repeated warnings by category & event_id while preserving unique message summaries
                 grouped_events = {}
                 for ev in abnormalities:
                     key = f"{ev.category}:{ev.event_id}"
@@ -637,7 +766,7 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
                         grouped_events[key] = {
                             'category': ev.category,
                             'event_id': ev.event_id,
-                            'message': ev.message,
+                            'messages': [ev.message],
                             'count': 1,
                             'first_seen': ev.timestamp,
                             'last_seen': ev.timestamp
@@ -645,6 +774,8 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
                     else:
                         grouped_events[key]['count'] += 1
                         grouped_events[key]['last_seen'] = ev.timestamp
+                        if ev.message not in grouped_events[key]['messages']:
+                            grouped_events[key]['messages'].append(ev.message)
 
                 events_html = """
                 <h3 style="margin-top: 0; margin-bottom: 12px; font-size: 16px; color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; font-weight: 700;">24-Hour Event Summary</h3>
@@ -653,20 +784,28 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
                 """
                 events_text = ""
                 for g in grouped_events.values():
-                    time_span = g['first_seen'].strftime('%H:%M')
+                    time_span = _format_event_time_ist(g['first_seen'])
                     if g['count'] > 1:
-                        time_span = f"{g['first_seen'].strftime('%H:%M')} – {g['last_seen'].strftime('%H:%M')} ({g['count']} occurrences)"
-                    safe_msg = html.escape(g['message'])
-                    badge_color = "# fee2e2" if g['category'] in ('DANGER', 'ALARM') else "#fef3c7"
+                        time_span = f"{_format_event_time_ist(g['first_seen'])} – {_format_event_time_ist(g['last_seen'])} ({g['count']} occurrences)"
+                    unique_msgs = g['messages']
+                    if len(unique_msgs) == 1:
+                        summary_msg = unique_msgs[0]
+                    else:
+                        summary_msg = "; ".join(unique_msgs[:3])
+                        if len(unique_msgs) > 3:
+                            summary_msg += f" (+{len(unique_msgs) - 3} more)"
+                    safe_msg = html.escape(summary_msg)
+                    badge_color = "#fee2e2" if g['category'] in ('DANGER', 'ALARM') else "#fef3c7"
                     text_color = "#b91c1c" if g['category'] in ('DANGER', 'ALARM') else "#b45309"
-                    events_html += f"<li style='margin-bottom: 6px;'><strong style='color: #475569;'>{time_span}</strong> <span style='font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px; background-color: {badge_color}; color: {text_color}; margin-right: 6px;'>{g['category']}</span> {safe_msg}</li>"
-                    events_text += f"- {time_span} [{g['category']}] {g['message']}\n"
+                    events_html += f"<li style='margin-bottom: 6px;'><strong style='color: #475569;'>{time_span}</strong> <span style='font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px; background-color: {badge_color}; color: {text_color}; margin-right: 6px;'>{html.escape(str(g['category']))}</span> {safe_msg}</li>"
+                    events_text += f"- {time_span} [{g['category']}] {summary_msg}\n"
                 events_html += "</ul></div>"
                 
-            raw_ph = live_ph_data[-1]["value"] if live_ph_data else None
-            raw_tds = live_tds_data[-1]["value"] if live_tds_data else None
-            raw_t = live_th_data[-1]["t"] if live_th_data else None
-            raw_h = live_th_data[-1]["h"] if live_th_data else None
+            raw_ph, raw_tds, tds_note, raw_t, raw_h = _get_digest_sensor_readings(ph_rows, tds_rows)
+            from sensors import get_water_temp
+            w_t, is_water_temp_estimated = get_water_temp()
+            water_temp_label = "Estimated Water Temp (from Air)" if is_water_temp_estimated else "Water Temperature"
+            w_t_val = f"{float(w_t):.1f}" if w_t is not None else "N/A"
 
             ph_val = f"{float(raw_ph):.2f}" if raw_ph is not None else "N/A"
             tds_val = f"{float(raw_tds):.2f}" if raw_tds is not None else "N/A"
@@ -678,7 +817,12 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
             cycle_html = ""
             if cycle_details and cycle_details.get("active"):
                 ml_verif = cycle_details.get("ml_verification", "Pending")
-                cycle_text = f"Grow Cycle: Day {cycle_details.get('day')} ({cycle_details.get('phase')} Phase)\nML Verification: {ml_verif}\nAdvice: {cycle_details.get('advice')}\n\n"
+                phase_str = str(cycle_details.get('phase') or '')
+                advice_str = str(cycle_details.get('advice') or '')
+                safe_phase = html.escape(phase_str)
+                safe_ml_verif = html.escape(str(ml_verif))
+                safe_advice = html.escape(advice_str)
+                cycle_text = f"Grow Cycle: Day {cycle_details.get('day')} ({phase_str} Phase)\nML Verification: {ml_verif}\nAdvice: {advice_str}\n\n"
                 cycle_html = f"""
                 <h3 style="margin-top: 0; margin-bottom: 12px; font-size: 16px; color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; font-weight: 700;">Grow Cycle Status</h3>
                 <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin-bottom: 24px;">
@@ -689,15 +833,15 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
                         </tr>
                         <tr>
                             <td style="padding: 6px 0; color: #64748b; font-weight: 600;">Active Phase:</td>
-                            <td style="padding: 6px 0; color: #0f172a; font-weight: 700;">{cycle_details.get('phase')}</td>
+                            <td style="padding: 6px 0; color: #0f172a; font-weight: 700;">{safe_phase}</td>
                         </tr>
                         <tr>
                             <td style="padding: 6px 0; color: #64748b; font-weight: 600;">Vision Status:</td>
-                            <td style="padding: 6px 0; color: #2563eb; font-weight: 700;">{ml_verif}</td>
+                            <td style="padding: 6px 0; color: #2563eb; font-weight: 700;">{safe_ml_verif}</td>
                         </tr>
                         <tr>
                             <td style="padding: 6px 0; color: #64748b; font-weight: 600; vertical-align: top;">Advice:</td>
-                            <td style="padding: 6px 0; color: #334155; line-height: 1.5;">{cycle_details.get('advice')}</td>
+                            <td style="padding: 6px 0; color: #334155; line-height: 1.5;">{safe_advice}</td>
                         </tr>
                     </table>
                 </div>
@@ -712,12 +856,14 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
             tank_html = ""
             if empty_tanks:
                 names_str = ", ".join(empty_tanks)
+                safe_names = html.escape(names_str)
                 tank_text += f"CRITICAL WARNING: The following solution tanks are EMPTY: {names_str}. Refill immediately!\n\n"
-                tank_html += f'<div style="font-family: inherit; background-color: #fef2f2; border: 1px solid #f87171; border-radius: 8px; padding: 16px; margin-bottom: 24px; color: #991b1b; font-size: 14px; line-height: 1.5;"><strong>Critical Warning:</strong> The following solution tanks are EMPTY: <span style="font-weight: 700;">{names_str}</span>. Dosing pumps are blocked; refill immediately to resume normal operation.</div>'
+                tank_html += f'<div style="font-family: inherit; background-color: #fef2f2; border: 1px solid #f87171; border-radius: 8px; padding: 16px; margin-bottom: 24px; color: #991b1b; font-size: 14px; line-height: 1.5;"><strong>Critical Warning:</strong> The following solution tanks are EMPTY: <span style="font-weight: 700;">{safe_names}</span>. Dosing pumps are blocked; refill immediately to resume normal operation.</div>'
             if low_tanks:
                 names_str = ", ".join(low_tanks)
+                safe_names = html.escape(names_str)
                 tank_text += f"Refill Advisory: The following solution tanks are critically low (< 10%): {names_str}.\n\n"
-                tank_html += f'<div style="font-family: inherit; background-color: #eef2ff; border: 1px solid #818cf8; border-radius: 8px; padding: 16px; margin-bottom: 24px; color: #3730a3; font-size: 14px; line-height: 1.5;"><strong>Refill Advisory:</strong> The following solution tanks are critically low (&lt; 10%): <span style="font-weight: 700;">{names_str}</span>. Please refill them soon.</div>'
+                tank_html += f'<div style="font-family: inherit; background-color: #eef2ff; border: 1px solid #818cf8; border-radius: 8px; padding: 16px; margin-bottom: 24px; color: #3730a3; font-size: 14px; line-height: 1.5;"><strong>Refill Advisory:</strong> The following solution tanks are critically low (&lt; 10%): <span style="font-weight: 700;">{safe_names}</span>. Please refill them soon.</div>'
 
             ml_text = ""
             ml_html = ""
@@ -726,8 +872,9 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
                     from camera_ml import detect_plant_stage
                     ml_res = detect_plant_stage()
                     if ml_res:
-                        ml_text = f"Machine Learning Vision Analysis:\nDetected Stage: {ml_res.get('stage', 'Unknown')}\n(Annotated analysis frame attached as 'ml_analysis.jpg')\n\n"
-                        ml_html = f'<div style="font-family: inherit; background-color: #eff6ff; border: 1px solid #60a5fa; border-radius: 8px; padding: 16px; margin-bottom: 24px; color: #1e40af; font-size: 14px; line-height: 1.5;"><strong>Machine Learning Vision Analysis:</strong><br>Detected Stage: <span style="font-weight: 700;">{ml_res.get("stage", "Unknown")}</span><br>Annotated frame (YOLO bounding boxes or HSV leaf segmenter overlay) is attached as <code>ml_analysis.jpg</code>.</div>'
+                        detected_stage_str = str(ml_res.get("stage", "Unknown"))
+                        ml_text = f"Machine Learning Vision Analysis:\nDetected Stage: {detected_stage_str}\n(Annotated analysis frame attached as 'ml_analysis.jpg')\n\n"
+                        ml_html = f'<div style="font-family: inherit; background-color: #eff6ff; border: 1px solid #60a5fa; border-radius: 8px; padding: 16px; margin-bottom: 24px; color: #1e40af; font-size: 14px; line-height: 1.5;"><strong>Machine Learning Vision Analysis:</strong><br>Detected Stage: <span style="font-weight: 700;">{html.escape(detected_stage_str)}</span><br>Annotated frame (YOLO bounding boxes or HSV leaf segmenter overlay) is attached as <code>ml_analysis.jpg</code>.</div>'
                         
                         annotated_path = ml_res.get("annotated_filepath")
                         if annotated_path and os.path.exists(annotated_path):
@@ -739,11 +886,49 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
                 except Exception as ml_e:
                     print(f"DEBUG: ML Analysis skipped due to error: {ml_e}")
 
-            body_text = f"Daily System Digest\n\n{tank_text}{ml_text}{cycle_text}Abnormalities (Past 24h):\n{events_text}\n\nCurrent Sensor Readings:\npH: {ph_val}\nEC: {tds_val}\nTemp: {t_val}C\nHumidity: {h_val}%\n\nCamera Status: {status_note}"
+            # Proactive Insights & EC Trial summary (Past 24h)
+            insights_text = ""
+            insights_html = ""
+            try:
+                from models import ProactiveInsight, EcTrial
+                recent_insights = ProactiveInsight.query.filter(
+                    ProactiveInsight.created_at >= yesterday
+                ).order_by(ProactiveInsight.created_at.desc()).all()
+                active_trial = EcTrial.query.filter_by(status='active').order_by(EcTrial.id.desc()).first()
+                if recent_insights or active_trial:
+                    insights_text = "Proactive Insights (Past 24h):\n"
+                    insights_html = "<h3 style=\"margin-top: 0; margin-bottom: 12px; font-size: 16px; color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; font-weight: 700;\">Proactive Insights (Past 24h)</h3><div style=\"background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin-bottom: 24px;\"><ul style=\"margin: 0; padding-left: 20px; font-size: 14px; color: #334155; line-height: 1.6;\">"
+                    if active_trial:
+                        t_msg = f"Active {active_trial.mode.title()} EC Trial: {active_trial.trial_min_ec:.2f}-{active_trial.trial_max_ec:.2f} mS/cm ({active_trial.delta_ec:+.2f} EC, {active_trial.trial_hours}h window)"
+                        insights_text += f"- [TRIAL] {t_msg}\n"
+                        insights_html += f"<li style='margin-bottom: 6px;'><strong style='color: #2563eb;'>[TRIAL]</strong> {html.escape(t_msg)}</li>"
+                    for ins in recent_insights:
+                        status_tag = "Resolved" if ins.resolved_at else ("Dismissed" if ins.is_read else "Active")
+                        proof_note = ""
+                        if ins.action_payload:
+                            try:
+                                _pl = json.loads(ins.action_payload) or {}
+                                _ev = _pl.get("evidence") if isinstance(_pl, dict) else None
+                                if isinstance(_ev, dict) and _ev:
+                                    _pairs = [f"{k}={v}" for k, v in list(_ev.items())[:5]]
+                                    proof_note = f" [Data: {', '.join(_pairs)}]"
+                            except Exception:
+                                pass
+                        insights_text += f"- [{ins.severity}] {ins.title} ({status_tag}): {ins.message}{proof_note}\n"
+                        sev_color = "#b91c1c" if ins.severity == 'DANGER' else ("#b45309" if ins.severity == 'WARNING' else "#1d4ed8")
+                        proof_html = f"<div style='color: #475569; font-size: 12px; margin-top: 2px;'>{html.escape(proof_note.strip())}</div>" if proof_note else ""
+                        insights_html += f"<li style='margin-bottom: 6px;'><strong style='color: {sev_color};'>[{html.escape(str(ins.severity))}] {html.escape(str(ins.title))}</strong> <span style='color: #64748b; font-size: 12px;'>({status_tag})</span>: {html.escape(str(ins.message))}{proof_html}</li>"
+                    insights_text += "\n"
+                    insights_html += "</ul></div>"
+            except Exception as ins_e:
+                print(f"DEBUG: Digest insights summary skipped: {ins_e}")
+
+            body_text = f"Daily System Digest\n\n{tank_text}{ml_text}{cycle_text}{insights_text}Abnormalities (Past 24h):\n{events_text}\n\nCurrent Sensor Readings:\npH: {ph_val}\nEC: {tds_val} mS/cm{tds_note}\n{water_temp_label}: {w_t_val}C\nAir Temp: {t_val}C\nHumidity: {h_val}%\n\nCamera Status: {status_note}"
             body_html = f"""
             {tank_html}
             {ml_html}
             {cycle_html}
+            {insights_html}
             {events_html}
             <h3 style="margin-top: 0; margin-bottom: 12px; font-size: 16px; color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; font-weight: 700;">Current Sensor Readings</h3>
             <div style="background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; margin-bottom: 24px;">
@@ -761,10 +946,14 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
                         </tr>
                         <tr style="border-bottom: 1px solid #e2e8f0;">
                             <td style="padding: 10px 16px; color: #334155; font-weight: 500;">Electrical Conductivity (EC)</td>
-                            <td style="padding: 10px 16px; text-align: right; color: #0f172a; font-weight: 700;">{tds_val} mS/cm</td>
+                            <td style="padding: 10px 16px; text-align: right; color: #0f172a; font-weight: 700;">{tds_val} mS/cm{html.escape(tds_note)}</td>
                         </tr>
                         <tr style="border-bottom: 1px solid #e2e8f0;">
-                            <td style="padding: 10px 16px; color: #334155; font-weight: 500;">Water Temperature</td>
+                            <td style="padding: 10px 16px; color: #334155; font-weight: 500;">{html.escape(water_temp_label)}</td>
+                            <td style="padding: 10px 16px; text-align: right; color: #0f172a; font-weight: 700;">{w_t_val}&deg;C</td>
+                        </tr>
+                        <tr style="border-bottom: 1px solid #e2e8f0;">
+                            <td style="padding: 10px 16px; color: #334155; font-weight: 500;">Air Temperature</td>
                             <td style="padding: 10px 16px; text-align: right; color: #0f172a; font-weight: 700;">{t_val}&deg;C</td>
                         </tr>
                         <tr>
@@ -774,7 +963,7 @@ def _async_send_report_email_worker(app_obj, include_ml_analysis=True):
                     </tbody>
                 </table>
             </div>
-            <p style="font-size: 13px; color: #64748b; margin-top: 16px;"><strong>Camera Status:</strong> {status_note}</p>
+            <p style="font-size: 13px; color: #64748b; margin-top: 16px;"><strong>Camera Status:</strong> {html.escape(status_note)}</p>
             """
             
             success, msg = sensor_monitor.send_report("Daily System Digest", body_text, attachments, html_body=body_html)
@@ -839,13 +1028,13 @@ def get_timelapse_route():
 
 def process_status_mail_check():
     from sensors import circulation_tracker
-    if circulation_tracker.is_drain_cycle:
+    if circulation_tracker.is_drain_cycle or (live_tds_data and live_tds_data[-1].get("is_drain_cycle")):
         # Reservoir water is temporarily out rotating in crop channels.
         # Suppress emergency disconnection alarms during normal drain circulation.
         return
 
     ph_val = round(live_ph_data[-1]['value'], 2) if live_ph_data and live_ph_data[-1]['status'] in ("OK", "DRAIN_CYCLE") and live_ph_data[-1]['value'] is not None else None
-    tds_val = round(live_tds_data[-1]['value'], 2) if live_tds_data and live_tds_data[-1]['status'] in ("OK", "DRAIN_CYCLE") and live_tds_data[-1]['value'] is not None else None
+    tds_val = round(live_tds_data[-1].get('effective_value', live_tds_data[-1]['value']), 2) if live_tds_data and live_tds_data[-1]['status'] in ("OK", "DRAIN_CYCLE") and live_tds_data[-1].get('effective_value', live_tds_data[-1]['value']) is not None else None
     t_val = round(live_th_data[-1]['t'], 1) if live_th_data and live_th_data[-1]['status'] in ("OK", "DRAIN_CYCLE") and live_th_data[-1]['t'] is not None else None
     h_val = round(live_th_data[-1]['h'], 1) if live_th_data and live_th_data[-1]['status'] in ("OK", "DRAIN_CYCLE") and live_th_data[-1]['h'] is not None else None
 
@@ -896,17 +1085,17 @@ def check_status_mail_route():
 
 @app.route("/get_ph_history")
 def g_ph_h():
-    d = PHData.query.order_by(PHData.id.desc()).limit(2000).all()
+    d = PHData.query.filter_by(archived=False).order_by(PHData.id.desc()).limit(2000).all()
     return jsonify({"ph_data": [x.to_json() for x in reversed(d)]})
 
 @app.route("/get_tds_history")
 def g_tds_h():
-    d = TDSData.query.order_by(TDSData.id.desc()).limit(2000).all()
+    d = TDSData.query.filter_by(archived=False).order_by(TDSData.id.desc()).limit(2000).all()
     return jsonify({"tds_data": [x.to_json() for x in reversed(d)]})
 
 @app.route("/get_temperature_humidity_history")
 def g_th_h():
-    d = TemperatureHumidityData.query.order_by(TemperatureHumidityData.id.desc()).limit(2000).all()
+    d = TemperatureHumidityData.query.filter_by(archived=False).order_by(TemperatureHumidityData.id.desc()).limit(2000).all()
     return jsonify({"temperature_humidity_data": [x.to_json() for x in reversed(d)]})
 
 @app.route("/delete_temperature_humidity_data", methods=["POST"])
@@ -953,7 +1142,9 @@ def get_email_config():
 @app.route("/update_email_config", methods=["POST"])
 def update_email_config():
     try:
-        data = request.json
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"error": "Invalid JSON payload"}), 400
         rec = data.get("recipient_email") or data.get("receiver_email") or ""
         new_config = {"smtp_server": "smtp.gmail.com", "smtp_port": 587, "sender_email": data.get("sender_email", ""), "receiver_email": rec, "recipient_email": rec, "sender_password": data.get("sender_password", "")}
         if os.path.exists("email_config.json"):
@@ -980,7 +1171,9 @@ def get_system_config():
 @app.route("/update_system_config", methods=["POST"])
 def update_system_config():
     try:
-        data = request.json
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"error": "Invalid JSON payload"}), 400
         config_path = "system_config.json"
         config = {}
         if os.path.exists(config_path):
@@ -1003,15 +1196,27 @@ def dosing_config():
         keys = [
             "reservoir_volume_l", "pump_flow_rate_ml_per_sec", "pump_flow_rate_ml_per_min", "max_dose_time_sec",
             "cooldown_minutes", "nutrient_gap_seconds", "dry_run_mode", "min_dose_time_sec",
+            "nutrient_ml_per_l_per_ec", "ph_up_ml_per_l_per_ph", "ph_down_ml_per_l_per_ph",
             "nutrient_a_volume_ml", "nutrient_b_volume_ml", "ph_up_volume_ml", "ph_down_volume_ml",
             "nutrient_a_capacity_ml", "nutrient_b_capacity_ml", "ph_up_capacity_ml", "ph_down_capacity_ml"
         ]
         
         if request.method == "POST":
-            data = request.json
+            data = request.get_json(silent=True) or {}
+            if not isinstance(data, dict):
+                return jsonify({"error": "Invalid JSON payload"}), 400
             for k in keys:
                 if k in data:
-                    config[k] = data[k]
+                    if k in ("nutrient_ml_per_l_per_ec", "ph_up_ml_per_l_per_ph", "ph_down_ml_per_l_per_ph"):
+                        if data[k] not in (None, ""):
+                            try:
+                                val_f = float(data[k])
+                                if val_f > 0:
+                                    config[k] = val_f
+                            except (ValueError, TypeError):
+                                pass
+                    else:
+                        config[k] = data[k]
             
             f_val = None
             if "pump_flow_rate_ml_per_sec" in data and data["pump_flow_rate_ml_per_sec"] not in (None, ""):
@@ -1050,16 +1255,17 @@ def dosing_config():
                     
                 v_key = fields["volume"]
                 c_key = fields["capacity"]
-                if v_key in data:
-                    tank.current_volume_ml = float(data[v_key])
+                if c_key in data and data[c_key] not in (None, ""):
+                    tank.capacity_ml = float(data[c_key])
+                if v_key in data and data[v_key] not in (None, ""):
+                    vol_val = float(data[v_key])
+                    tank.current_volume_ml = vol_val
                     if tank.current_volume_ml > 0:
                         tank.last_alert_sent = 0.0
                         tank.consecutive_blocked_attempts = 0
                         tank.next_allowed_alert_time = 0.0
-                    if c_key not in data:
-                        tank.capacity_ml = float(data[v_key])
-                if c_key in data:
-                    tank.capacity_ml = float(data[c_key])
+                    if c_key not in data and (not tank.capacity_ml or tank.capacity_ml < vol_val):
+                        tank.capacity_ml = vol_val
             db.session.commit()
             
             try:
@@ -1104,6 +1310,9 @@ def dosing_config():
             "nutrient_gap_seconds": config.get("nutrient_gap_seconds", 10),
             "dry_run_mode": config.get("dry_run_mode", False),
             "min_dose_time_sec": config.get("min_dose_time_sec", 2.0),
+            "nutrient_ml_per_l_per_ec": config.get("nutrient_ml_per_l_per_ec", 2.0),
+            "ph_up_ml_per_l_per_ph": config.get("ph_up_ml_per_l_per_ph", 0.5),
+            "ph_down_ml_per_l_per_ph": config.get("ph_down_ml_per_l_per_ph", 0.5),
             "nutrient_a_capacity_ml": nut_a_cap,
             "nutrient_a_volume_ml": nut_a_vol,
             "nutrient_b_capacity_ml": nut_b_cap,
@@ -1130,12 +1339,16 @@ def parse_and_build_stages_json(data):
     # Extract stages dictionary (support data["stages"] or root payload keys)
     stages_input = data.get("stages") if isinstance(data.get("stages"), dict) else data
 
-    # Determine phase keys (Canonical 3-Phase vs Legacy Fallback)
-    has_canonical = any(k in stages_input for k in ["Seedling", "Harvesting", "Harvest", "Germination"])
-    has_legacy = any(k in stages_input for k in ["Flowering", "Maturity"]) and not has_canonical
+    # Determine phase keys (Canonical 3-Phase vs Legacy Fallback vs Maturity)
+    has_flowering = "Flowering" in stages_input
+    has_maturity = "Maturity" in stages_input
+    has_seedling = "Seedling" in stages_input
+    has_harvesting = "Harvesting" in stages_input
 
-    if has_legacy:
+    if has_flowering and not has_seedling:
         phase_keys = ["Vegetative", "Flowering", "Maturity"]
+    elif has_maturity and not has_harvesting:
+        phase_keys = ["Seedling", "Vegetative", "Maturity"]
     else:
         phase_keys = ["Seedling", "Vegetative", "Harvesting"]
 
@@ -1161,17 +1374,19 @@ def parse_and_build_stages_json(data):
         # Retrieve or compute duration_days
         duration_days = formatted_stage.get("duration_days")
         if duration_days is None:
-            duration_days = default_durations.get(key, 14)
+            parsed_dur = default_durations.get(key, 14)
         else:
             try:
-                duration_days = int(duration_days)
+                parsed_dur = int(duration_days)
             except (ValueError, TypeError):
-                duration_days = default_durations.get(key, 14)
+                parsed_dur = default_durations.get(key, 14)
+        if parsed_dur <= 0:
+            raise ValueError(f"duration_days for '{key}' must be a positive integer.")
 
-        formatted_stage["duration_days"] = duration_days
+        formatted_stage["duration_days"] = parsed_dur
         formatted_stage["start_day"] = current_start_day
 
-        current_start_day += duration_days
+        current_start_day += parsed_dur
         parsed_stages[key] = formatted_stage
 
     # Include any custom/extra stage keys provided in payload
@@ -1179,11 +1394,16 @@ def parse_and_build_stages_json(data):
     for key, stage_data in stages_input.items():
         if key not in parsed_stages and isinstance(stage_data, dict) and key not in reserved_keys:
             formatted_stage = dict(stage_data)
-            duration = formatted_stage.get("duration_days", 14)
-            try:
-                duration = int(duration)
-            except (ValueError, TypeError):
+            raw_dur = formatted_stage.get("duration_days", 14)
+            if raw_dur is None:
                 duration = 14
+            else:
+                try:
+                    duration = int(raw_dur)
+                except (ValueError, TypeError):
+                    duration = 14
+            if duration <= 0:
+                raise ValueError(f"duration_days for '{key}' must be a positive integer.")
             formatted_stage["duration_days"] = duration
             formatted_stage["start_day"] = current_start_day
             current_start_day += duration
@@ -1198,18 +1418,28 @@ def manage_presets():
         return jsonify([p.to_json() for p in presets])
         
     elif request.method == 'POST':
-        data = request.json or {}
-        image_url = data.get('image_url', '/images/logo.jpg')
-        if not image_url or not image_url.strip():
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"error": "Invalid JSON payload."}), 400
+        name = str(data.get('name') or '').strip()
+        if not name:
+            return jsonify({"error": "Preset name is required and cannot be empty."}), 400
+
+        raw_image = data.get('image_url') if data.get('image_url') is not None else data.get('image')
+        image_url = str(raw_image).strip() if raw_image is not None else ''
+        if not image_url:
             image_url = '/images/logo.jpg'
             
-        stages_json = parse_and_build_stages_json(data)
+        try:
+            stages_json = parse_and_build_stages_json(data)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
             
         new_preset = PlantPreset(
-            name=data.get('name', 'Custom Plant'),
+            name=name,
             image_url=image_url,
             stages_json=stages_json,
-            is_continuous_harvest=data.get('is_continuous_harvest', False)
+            is_continuous_harvest=bool(data.get('is_continuous_harvest', False))
         )
         db.session.add(new_preset)
         db.session.commit()
@@ -1228,12 +1458,23 @@ def manage_preset(preset_id):
         abort(404)
     
     if request.method == 'PUT':
-        data = request.json or {}
-        preset.name = data.get('name', preset.name)
-        preset.image_url = data.get('image_url', preset.image_url)
-        preset.stages_json = parse_and_build_stages_json(data)
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"error": "Invalid JSON payload."}), 400
+        if 'name' in data:
+            new_name = str(data.get('name') or '').strip()
+            if not new_name:
+                return jsonify({"error": "Preset name cannot be empty."}), 400
+            preset.name = new_name
+        raw_image = data.get('image_url') if 'image_url' in data else data.get('image')
+        if raw_image is not None and str(raw_image).strip():
+            preset.image_url = str(raw_image).strip()
+        try:
+            preset.stages_json = parse_and_build_stages_json(data)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
         if 'is_continuous_harvest' in data:
-            preset.is_continuous_harvest = data.get('is_continuous_harvest')
+            preset.is_continuous_harvest = bool(data.get('is_continuous_harvest'))
         db.session.commit()
         db.session.add(PresetAuditLog(preset_name=preset.name, action="Updated"))
         db.session.commit()
@@ -1293,22 +1534,30 @@ def update_grow_cycle_progress():
     target_stage = data.get("plant_stage") or data.get("phase") or data.get("stage")
 
     s.cycle_start_date = datetime.utcnow() - timedelta(days=target_day)
+    db.session.commit()
 
     if target_stage and str(target_stage).strip():
         s.plant_stage = str(target_stage).strip()
+        db.session.commit()
     else:
-        cycle_info = grow_cycle_helper.get_active_grow_cycle_details()
+        cycle_info = grow_cycle_helper.get_active_grow_cycle_details(force_refresh=True)
         if cycle_info and cycle_info.get("scheduled_phase") and cycle_info.get("scheduled_phase") not in ["None", "Unknown", "Error"]:
             s.plant_stage = cycle_info["scheduled_phase"]
+            db.session.commit()
 
-    db.session.commit()
-
-    cycle_details = grow_cycle_helper.get_active_grow_cycle_details()
+    cycle_details = grow_cycle_helper.get_active_grow_cycle_details(force_refresh=True)
     socketio.emit('grow_cycle_update', cycle_details)
     
     try:
-        from camera_ml import detect_plant_stage
-        threading.Thread(target=detect_plant_stage, daemon=True).start()
+        app_obj = current_app._get_current_object()
+        def _run_ml_bg():
+            try:
+                with app_obj.app_context():
+                    from camera_ml import detect_plant_stage
+                    detect_plant_stage()
+            except Exception as ml_err:
+                print(f"Error in background ML analysis: {ml_err}")
+        threading.Thread(target=_run_ml_bg, daemon=True).start()
     except Exception as e:
         print(f"Error triggering ML analysis: {e}")
 
@@ -1323,20 +1572,20 @@ def update_grow_cycle_progress():
 
 @app.route('/api/cycle/new', methods=['POST'])
 def start_new_cycle():
+    csv_path = None
+    json_path = None
     try:
-        csv_path, json_path = generate_cycle_reports()
-        
-        config_path = "system_config.json"
-        with open(config_path, "r") as f:
-            config = json.load(f)
-        recipient_email = config.get("recipient_email")
+        email_cfg = sensor_monitor.email_config or sensor_monitor.load_email_config()
+        recipient_email = (email_cfg.get("recipient_email") or email_cfg.get("receiver_email") or "").strip()
         if not recipient_email:
-            return jsonify({"error": "No recipient_email configured in system_config.json"}), 500
+            return jsonify({"error": "No recipient_email configured in email_config.json"}), 400
+
+        csv_path, json_path = generate_cycle_reports()
             
         try:
             attachments_dict = {}
             for path in [csv_path, json_path]:
-                if os.path.exists(path):
+                if path and os.path.exists(path):
                     with open(path, "rb") as f:
                         attachments_dict[os.path.basename(path)] = f.read()
 
@@ -1359,7 +1608,7 @@ def start_new_cycle():
         status = PlantStageStatus.query.first()
         if status:
             status.cycle_start_date = datetime.utcnow()
-            preset = PlantPreset.query.filter_by(name=status.plant_name).first()
+            preset = PlantPreset.query.filter_by(name=status.plant_name, is_hidden=False).first()
             if preset:
                 stages = json.loads(preset.stages_json)
                 sorted_stages = sorted(stages.items(), key=lambda x: x[1].get('start_day', 0))
@@ -1372,6 +1621,13 @@ def start_new_cycle():
     except Exception as e:
         db.session.rollback()
         return jsonify({"error": str(e)}), 500
+    finally:
+        for temp_path in (csv_path, json_path):
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
 
 
 # --- SPA SERVING FALLBACK ROUTE ---
@@ -1395,11 +1651,13 @@ def change_grow_cycle_phase():
     if not s or not s.plant_name:
         return jsonify({"error": "No active growth cycle found."}), 400
 
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON payload."}), 400
     direction = data.get("direction") # "next" or "prev"
     target_phase = data.get("phase")
 
-    preset = PlantPreset.query.filter_by(name=s.plant_name).first()
+    preset = PlantPreset.query.filter_by(name=s.plant_name, is_hidden=False).first()
     if not preset:
         return jsonify({"error": f"Plant preset '{s.plant_name}' not found."}), 404
 
@@ -1434,25 +1692,30 @@ def change_grow_cycle_phase():
 
     new_stage = stage_names[new_idx]
     new_stage_info = stages[new_stage]
-    target_start_day = new_stage_info.get('start_day', 1)
+    target_start_day = int(new_stage_info.get('start_day', 0))
 
     s.plant_stage = new_stage
-    s.cycle_start_date = datetime.utcnow() - timedelta(days=max(0, target_start_day - 1))
+    s.cycle_start_date = datetime.utcnow() - timedelta(days=max(0, target_start_day))
     db.session.commit()
 
     log_event(
         "GROW_CYCLE_PHASE_CHANGED", "INFO",
         f"Growth cycle phase manually changed from '{current_stage}' to '{new_stage}' for plant '{s.plant_name}'."
     )
-    
-    sensor_monitor.send_email_alert("SYSTEM", f"Growth cycle phase manually updated to '{new_stage}' for '{s.plant_name}'.", "INFO", True)
 
-    details = grow_cycle_helper.get_active_grow_cycle_details()
+    details = grow_cycle_helper.get_active_grow_cycle_details(force_refresh=True)
     socketio.emit('grow_cycle_update', details)
     
     try:
-        from camera_ml import detect_plant_stage
-        threading.Thread(target=detect_plant_stage, daemon=True).start()
+        app_obj = current_app._get_current_object()
+        def _run_ml_bg():
+            try:
+                with app_obj.app_context():
+                    from camera_ml import detect_plant_stage
+                    detect_plant_stage()
+            except Exception as ml_err:
+                print(f"Error in background ML analysis: {ml_err}")
+        threading.Thread(target=_run_ml_bg, daemon=True).start()
     except Exception as e:
         print(f"Error triggering ML analysis: {e}")
 
@@ -1483,7 +1746,7 @@ def get_system_health():
             db_journal_mode = f"error: {e}"
 
         hal_status = {
-            "is_hardware_available": getattr(hal, "is_hardware_available", False),
+            "is_hardware_available": bool(getattr(hal, "HARDWARE_AVAILABLE", getattr(hal, "is_hardware_available", False))),
             "pump_status": getattr(hal, "pump_status", {}),
         }
 
@@ -1552,11 +1815,174 @@ def dismiss_insight(insight_id):
     """Marks a specific proactive insight as read so it disappears from the dashboard."""
     try:
         from models import ProactiveInsight
-        insight = ProactiveInsight.query.get(insight_id)
+        insight = db.session.get(ProactiveInsight, insight_id)
         if not insight:
             return jsonify({"error": "Insight not found"}), 404
         insight.is_read = True
         db.session.commit()
         return jsonify({"message": "Insight dismissed"}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/insights/<int:insight_id>/apply_action", methods=["POST"])
+def apply_insight_action(insight_id):
+    """Executes a 1-click actionable recommendation from a ProactiveInsight with full validation and audit logging."""
+    try:
+        from models import ProactiveInsight, EcTrial
+        insight = db.session.get(ProactiveInsight, insight_id)
+        if not insight:
+            return jsonify({"error": "Insight not found"}), 404
+        if insight.is_read:
+            return jsonify({"error": "Insight action was already applied or dismissed."}), 409
+
+        payload = {}
+        if insight.action_payload:
+            try:
+                payload = json.loads(insight.action_payload) or {}
+            except Exception:
+                payload = {}
+        req_body = request.get_json(silent=True) or {}
+        action_type = insight.action_type
+
+        if action_type == "RESET_FAULT":
+            raw_pid = payload.get("pump_id")
+            if raw_pid not in (1, 2, 3, 4, "1", "2", "3", "4", "ec"):
+                return jsonify({"error": f"Invalid pump_id '{raw_pid}' for fault reset."}), 400
+            dosing.reset_hw_fault(raw_pid)
+            insight.is_read = True
+            insight.resolved_at = datetime.utcnow()
+            db.session.commit()
+            log_event(
+                "INSIGHT_ACTION_APPLIED", "INFO",
+                f"Reset hardware fault for Pump {raw_pid} via insight #{insight.id}.",
+                {"insight_id": insight.id, "action_type": action_type, "pump_id": raw_pid, "evidence": payload.get("evidence")},
+            )
+            return jsonify({"message": f"Fault reset for Pump {raw_pid}.", "action_type": action_type}), 200
+
+        if action_type in ("SUGGEST_EC_TRIAL", "EVALUATE_EC_TRIAL"):
+            status = PlantStageStatus.query.first()
+            if status and status.state:
+                return jsonify({"error": "Switch to Manual mode to apply manual EC trial adjustments."}), 409
+            tds_row = SensorLimits.query.filter_by(sensor_type="tds").first()
+            if not tds_row:
+                return jsonify({"error": "EC sensor limits not configured."}), 404
+
+            decision = req_body.get("decision") or payload.get("recommendation") or "apply"
+            if decision not in ("apply", "keep", "increase", "decrease"):
+                return jsonify({"error": f"Unsupported decision '{decision}'."}), 400
+
+            now_utc = datetime.utcnow()
+            if decision == "keep":
+                linked_trial_id = payload.get("trial_id")
+                if linked_trial_id:
+                    try:
+                        lt = db.session.get(EcTrial, int(linked_trial_id))
+                    except (TypeError, ValueError):
+                        lt = None
+                    if lt:
+                        lt.outcome = "keep"
+                        lt.outcome_note = f"{lt.outcome_note or ''} (Confirmed kept by user)".strip()
+                insight.is_read = True
+                insight.resolved_at = now_utc
+                db.session.commit()
+                log_event(
+                    "EC_TRIAL_KEPT", "INFO",
+                    f"User kept EC limits at {tds_row.min_value:.2f}-{tds_row.max_value:.2f} mS/cm.",
+                    {"insight_id": insight.id, "trial_id": linked_trial_id, "min_ec": tds_row.min_value, "max_ec": tds_row.max_value, "evidence": payload.get("evidence")},
+                )
+                return jsonify({"message": f"Kept EC limits at {tds_row.min_value:.2f}–{tds_row.max_value:.2f} mS/cm."}), 200
+
+            base_min = float(tds_row.min_value)
+            base_max = float(tds_row.max_value)
+            # Compute delta relative to live SensorLimits so concurrent manual edits are respected safely
+            raw_delta_hint = float(payload.get("delta_ec", 0.1) or 0.1)
+            raw_step = abs(raw_delta_hint)
+            step = max(0.05, min(raw_step, 0.5))
+            if decision == "decrease" or (decision == "apply" and raw_delta_hint < 0):
+                delta_ec = -step
+            else:
+                delta_ec = step
+
+            new_min = round(max(0.2, min(3.4, base_min + delta_ec)), 2)
+            new_max = round(max(new_min + 0.1, min(3.5, base_max + delta_ec)), 2)
+            applied_delta = round(new_min - base_min, 2)
+
+            if not (0.0 <= new_min < new_max <= 10.0):
+                return jsonify({"error": "Suggested EC bounds are out of safe range (0–10 mS/cm)."}), 400
+            if abs(applied_delta) < 1e-6:
+                return jsonify({"error": f"EC target is already at the safe boundary ({new_min:.2f}–{new_max:.2f} mS/cm)."}), 409
+
+            # Capture live baseline EC/pH snapshot for post-trial evaluation proof
+            import math as _math
+            recent_ec_row = TDSData.query.filter_by(archived=False).order_by(TDSData.date.desc()).first()
+            recent_ph_row = PHData.query.filter_by(archived=False).order_by(PHData.timestamp.desc()).first()
+            _raw_ec = float(recent_ec_row.tds_value) if recent_ec_row and recent_ec_row.tds_value is not None else None
+            _raw_ph = float(recent_ph_row.ph_value) if recent_ph_row and recent_ph_row.ph_value is not None else None
+            baseline_ec = _raw_ec if (_raw_ec is not None and _math.isfinite(_raw_ec) and 0.0 < _raw_ec <= 10.0) else None
+            baseline_ph = _raw_ph if (_raw_ph is not None and _math.isfinite(_raw_ph) and 0.01 <= _raw_ph <= 14.0) else None
+
+            trial_hours = max(1, min(168, int(payload.get("trial_hours", 24) or 24)))
+            tds_row.min_value = new_min
+            tds_row.max_value = new_max
+            tds_row.updated_at = now_utc
+
+            for old_t in EcTrial.query.filter_by(mode="manual", status="active").all():
+                old_t.status = "cancelled"
+                old_t.outcome_note = "Superseded by newer manual EC trial."
+            evidence_snapshot = {
+                "source_insight_id": insight.id,
+                "decision": decision,
+                "baseline_ec": baseline_ec,
+                "baseline_ph": baseline_ph,
+                "insight_evidence": payload.get("evidence"),
+            }
+            new_trial = EcTrial(
+                mode="manual",
+                status="active",
+                base_min_ec=base_min,
+                base_max_ec=base_max,
+                trial_min_ec=new_min,
+                trial_max_ec=new_max,
+                delta_ec=applied_delta,
+                trial_hours=trial_hours,
+                baseline_ec=baseline_ec,
+                baseline_ph=baseline_ph,
+                evidence_json=json.dumps(evidence_snapshot),
+                started_at=now_utc,
+                ends_at=now_utc + timedelta(hours=trial_hours),
+            )
+            db.session.add(new_trial)
+            insight.is_read = True
+            insight.resolved_at = now_utc
+            db.session.commit()
+            try:
+                import db_cache
+                db_cache.init_cache(app, db, force=True)
+            except Exception:
+                pass
+            log_event(
+                "EC_TRIAL_STARTED", "INFO",
+                f"Manual EC trial started: {new_min:.2f}-{new_max:.2f} mS/cm ({applied_delta:+.2f} EC) for {trial_hours}h.",
+                {"trial_id": new_trial.id, "mode": "manual", "base_min": base_min, "base_max": base_max, "trial_min": new_min, "trial_max": new_max, "delta_ec": applied_delta, "trial_hours": trial_hours, "baseline_ec": baseline_ec, "baseline_ph": baseline_ph, "evidence": payload.get("evidence")},
+            )
+            return jsonify({
+                "message": f"Applied {trial_hours}h EC trial: {new_min:.2f}–{new_max:.2f} mS/cm.",
+                "trial": new_trial.to_json(),
+                "limits": {"min": new_min, "max": new_max},
+            }), 200
+
+        return jsonify({"error": f"No executable action for type '{action_type}'."}), 400
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/ec_trials", methods=["GET"])
+def get_ec_trials():
+    """Return active and recent EC hit-and-trial experiments."""
+    try:
+        from models import EcTrial
+        trials = EcTrial.query.order_by(EcTrial.id.desc()).limit(10).all()
+        active = next((t.to_json() for t in trials if t.status == "active"), None)
+        return jsonify({"active_trial": active, "trials": [t.to_json() for t in trials]}), 200
     except Exception as e:
         return jsonify({"error": str(e)}), 500

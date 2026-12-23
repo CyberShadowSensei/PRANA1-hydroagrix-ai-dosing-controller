@@ -64,7 +64,7 @@ const Temperature = () => {
  const interval = setInterval(fetchTemperatureHumidityData, 300000);
 
  // Using singleton socket imported from ../socket
- socket.on('telemetry_update', (data) => {
+ const handleTelemetry = (data) => {
  const temp = data.temperature ?? 0;
  const hum = data.humidity ?? 0;
  setCurrentTemperatureHumidity({ temperature: temp, humidity: hum });
@@ -75,11 +75,13 @@ const Temperature = () => {
  const withoutLive = prev.filter(p => !p.isLive);
  return [...withoutLive, { time: now, temperature: temp, humidity: hum, isLive: true }];
  });
- });
+ };
+
+ socket.on('telemetry_update', handleTelemetry);
 
  return () => {
  clearInterval(interval);
- socket.off('telemetry_update');
+ socket.off('telemetry_update', handleTelemetry);
  };
  }, []);
 

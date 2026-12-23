@@ -2,9 +2,24 @@
  * Settings Component
  * System configuration hub for universal motor flow rates (mL/min & mL/s), tank capacities, and email alerts.
  */
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { Save, Mail, Lock, User, Sliders } from 'lucide-react';
+import socket from '../socket';
+
+const TANK_VOLUME_KEYS = new Set([
+ 'nutrient_a_volume_ml',
+ 'nutrient_b_volume_ml',
+ 'ph_up_volume_ml',
+ 'ph_down_volume_ml',
+]);
+
+const TANK_ID_TO_VOLUME_KEY = {
+ 1: 'nutrient_a_volume_ml',
+ 2: 'nutrient_b_volume_ml',
+ 3: 'ph_up_volume_ml',
+ 4: 'ph_down_volume_ml',
+};
 
 const Settings = () => {
  const [config, setConfig] = useState({
@@ -19,6 +34,18 @@ const Settings = () => {
  const [emailStatus, setEmailStatus] = useState({ type: '', message: '' });
  const [dosingStatus, setDosingStatus] = useState({ type: '', message: '' });
  const [flowUnit, setFlowUnit] = useState('min');
+ const [flowRateInput, setFlowRateInput] = useState('60');
+ const [dirtyTankVolumes, setDirtyTankVolumes] = useState(() => new Set());
+ const flowUnitRef = useRef('min');
+ const dirtyTankVolumesRef = useRef(dirtyTankVolumes);
+
+ useEffect(() => {
+ flowUnitRef.current = flowUnit;
+ }, [flowUnit]);
+
+ useEffect(() => {
+ dirtyTankVolumesRef.current = dirtyTankVolumes;
+ }, [dirtyTankVolumes]);
 
  const [dosingConfig, setDosingConfig] = useState({
  reservoir_volume_l: 10.0,
@@ -44,6 +71,33 @@ const Settings = () => {
  useEffect(() => {
  fetchConfig();
  fetchDosingConfig();
+
+ const syncLiveTankVolumes = async () => {
+ try {
+ const res = await axios.get(`/get_tank_levels?t=${new Date().getTime()}`);
+ const tanks = res?.data?.tanks || res?.data || [];
+ if (!Array.isArray(tanks)) return;
+ setDosingConfig(prev => {
+ const next = { ...prev };
+ tanks.forEach(t => {
+ const vKey = TANK_ID_TO_VOLUME_KEY[t.tank_id];
+ if (vKey && !dirtyTankVolumesRef.current.has(vKey) && t.current_volume_ml !== undefined) {
+ next[vKey] = t.current_volume_ml;
+ }
+ });
+ return next;
+ });
+ } catch (e) {
+ // Ignore transient sync errors
+ }
+ };
+
+ socket.on('tank_levels_updated', syncLiveTankVolumes);
+ socket.on('pump_activity', syncLiveTankVolumes);
+ return () => {
+ socket.off('tank_levels_updated', syncLiveTankVolumes);
+ socket.off('pump_activity', syncLiveTankVolumes);
+ };
  }, []);
 
  const handleSendReport = async () => {
@@ -52,7 +106,7 @@ const Settings = () => {
  try {
  const response = await axios.post('/send_report_email');
  if (response.status === 200) {
- setEmailStatus({ type: 'success', message: 'Report email sent successfully!' });
+ setEmailStatus({ type: 'success', message: 'Report email queued for delivery!' });
  }
  } catch (error) {
  setEmailStatus({ type: 'error', message: `Error: ${error.response?.data?.error || error.message}` });
@@ -78,10 +132,44 @@ const Settings = () => {
  const fetchDosingConfig = async () => {
  try {
  const response = await axios.get(`/api/dosing_config?t=${new Date().getTime()}`);
- setDosingConfig(response.data);
+ const data = response.data || {};
+ setDosingConfig(data);
+ const secRate = parseFloat(data.pump_flow_rate_ml_per_sec);
+ if (!Number.isNaN(secRate) && secRate > 0) {
+ setFlowRateInput(
+ flowUnitRef.current === 'min'
+ ? String(Math.round(secRate * 60 * 100) / 100)
+ : String(secRate)
+ );
+ } else {
+ setFlowRateInput('');
+ }
  } catch (error) {
  console.error('Error fetching dosing config:', error);
  }
+ };
+
+ const handleFlowUnitChange = (nextUnit) => {
+ setFlowUnit(nextUnit);
+ const secRate = parseFloat(dosingConfig.pump_flow_rate_ml_per_sec);
+ if (!Number.isNaN(secRate) && secRate > 0) {
+ setFlowRateInput(
+ nextUnit === 'min'
+ ? String(Math.round(secRate * 60 * 100) / 100)
+ : String(secRate)
+ );
+ } else {
+ setFlowRateInput('');
+ }
+ };
+
+ const handleTankVolumeChange = (field, rawValue) => {
+ setDirtyTankVolumes(prev => {
+ const next = new Set(prev);
+ next.add(field);
+ return next;
+ });
+ setDosingConfig(prev => ({ ...prev, [field]: rawValue }));
  };
 
  // 1. Independent Email Form Submission
@@ -136,18 +224,27 @@ const Settings = () => {
  setDosingStatus({ type: '', message: '' });
 
  try {
- // Fill any blank/unfilled fields with default values
+ // Fill any blank/unfilled fields with default values, skipping untouched live tank volumes
  const sanitizedConfig = {};
  Object.keys(DOSING_DEFAULTS).forEach(key => {
+ if (TANK_VOLUME_KEYS.has(key) && !dirtyTankVolumes.has(key)) {
+ return;
+ }
  const val = dosingConfig[key];
- if (val === '' || val === null || val === undefined || Number.isNaN(val)) {
+ if (typeof DOSING_DEFAULTS[key] === 'boolean') {
+ sanitizedConfig[key] = Boolean(val);
+ return;
+ }
+ const parsed = parseFloat(val);
+ if (val === '' || val === null || val === undefined || Number.isNaN(parsed)) {
  sanitizedConfig[key] = DOSING_DEFAULTS[key];
  } else {
- sanitizedConfig[key] = val;
+ sanitizedConfig[key] = parsed;
  }
  });
 
  await axios.post('/api/dosing_config', sanitizedConfig);
+ setDirtyTankVolumes(new Set());
  setDosingStatus({ type: 'success', message: 'System & Dosing parameters saved successfully!' });
  await fetchDosingConfig();
  } catch (error) {
@@ -186,11 +283,11 @@ const Settings = () => {
  </label>
  <input
  type="number"
- step="1"
+ step="any"
  min="1"
  max="1000"
  value={dosingConfig.reservoir_volume_l ?? 10}
- onChange={(e) => setDosingConfig({ ...dosingConfig, reservoir_volume_l: e.target.value === '' ? '' : Math.round(Number(e.target.value)) })}
+ onChange={(e) => setDosingConfig(prev => ({ ...prev, reservoir_volume_l: e.target.value }))}
  className="w-full bg-slate-950 border border-slate-800 rounded-lg py-2.5 px-4 text-white focus:ring-2 focus:ring-cyan-500 outline-none"
  />
  <p className="text-xs text-slate-500 mt-1">Total volume of main reservoir.</p>
@@ -204,14 +301,14 @@ const Settings = () => {
  <div className="flex items-center space-x-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-xs">
  <button
  type="button"
- onClick={() => setFlowUnit('min')}
+ onClick={() => handleFlowUnitChange('min')}
  className={`px-2 py-0.5 rounded transition-colors ${flowUnit === 'min' ? 'bg-cyan-500/20 text-cyan-400 font-semibold' : 'text-slate-500 hover:text-slate-300'}`}
  >
  mL/min
  </button>
  <button
  type="button"
- onClick={() => setFlowUnit('sec')}
+ onClick={() => handleFlowUnitChange('sec')}
  className={`px-2 py-0.5 rounded transition-colors ${flowUnit === 'sec' ? 'bg-cyan-500/20 text-cyan-400 font-semibold' : 'text-slate-500 hover:text-slate-300'}`}
  >
  mL/s
@@ -223,15 +320,19 @@ const Settings = () => {
  step="any"
  min="0.01"
  placeholder={flowUnit === 'min' ? "e.g. 50" : "e.g. 0.83"}
- value={
- flowUnit === 'min'
- ? (dosingConfig.pump_flow_rate_ml_per_sec ? Math.round(dosingConfig.pump_flow_rate_ml_per_sec * 60 * 100) / 100 : '')
- : (dosingConfig.pump_flow_rate_ml_per_sec ?? '')
- }
+ value={flowRateInput}
  onChange={(e) => {
- const val = e.target.value === '' ? '' : Number(e.target.value);
- const secVal = val === '' ? '' : (flowUnit === 'min' ? val / 60.0 : val);
- setDosingConfig({ ...dosingConfig, pump_flow_rate_ml_per_sec: secVal });
+ const raw = e.target.value;
+ setFlowRateInput(raw);
+ if (raw === '') {
+ setDosingConfig(prev => ({ ...prev, pump_flow_rate_ml_per_sec: '' }));
+ return;
+ }
+ const parsed = parseFloat(raw);
+ if (!Number.isNaN(parsed)) {
+ const secVal = flowUnit === 'min' ? parsed / 60.0 : parsed;
+ setDosingConfig(prev => ({ ...prev, pump_flow_rate_ml_per_sec: secVal }));
+ }
  }}
  className="w-full bg-slate-950 border border-slate-800 rounded-lg py-2.5 px-4 text-white focus:ring-2 focus:ring-cyan-500 outline-none"
  />
@@ -259,7 +360,7 @@ const Settings = () => {
  step="any"
  min="0"
  value={dosingConfig.nutrient_a_volume_ml ?? 500}
- onChange={(e) => setDosingConfig({ ...dosingConfig, nutrient_a_volume_ml: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => handleTankVolumeChange('nutrient_a_volume_ml', e.target.value)}
  className="w-full bg-slate-900 border border-slate-800 rounded-lg py-2 px-3 text-white text-sm focus:ring-2 focus:ring-purple-500 outline-none"
  />
  </div>
@@ -270,7 +371,7 @@ const Settings = () => {
  step="any"
  min="1"
  value={dosingConfig.nutrient_a_capacity_ml ?? 5000}
- onChange={(e) => setDosingConfig({ ...dosingConfig, nutrient_a_capacity_ml: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => setDosingConfig(prev => ({ ...prev, nutrient_a_capacity_ml: e.target.value }))}
  className="w-full bg-slate-900 border border-slate-800 rounded-lg py-2 px-3 text-white text-sm focus:ring-2 focus:ring-purple-500 outline-none"
  />
  </div>
@@ -288,7 +389,7 @@ const Settings = () => {
  step="any"
  min="0"
  value={dosingConfig.nutrient_b_volume_ml ?? 500}
- onChange={(e) => setDosingConfig({ ...dosingConfig, nutrient_b_volume_ml: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => handleTankVolumeChange('nutrient_b_volume_ml', e.target.value)}
  className="w-full bg-slate-900 border border-slate-800 rounded-lg py-2 px-3 text-white text-sm focus:ring-2 focus:ring-purple-500 outline-none"
  />
  </div>
@@ -299,7 +400,7 @@ const Settings = () => {
  step="any"
  min="1"
  value={dosingConfig.nutrient_b_capacity_ml ?? 5000}
- onChange={(e) => setDosingConfig({ ...dosingConfig, nutrient_b_capacity_ml: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => setDosingConfig(prev => ({ ...prev, nutrient_b_capacity_ml: e.target.value }))}
  className="w-full bg-slate-900 border border-slate-800 rounded-lg py-2 px-3 text-white text-sm focus:ring-2 focus:ring-purple-500 outline-none"
  />
  </div>
@@ -317,7 +418,7 @@ const Settings = () => {
  step="any"
  min="0"
  value={dosingConfig.ph_up_volume_ml ?? 500}
- onChange={(e) => setDosingConfig({ ...dosingConfig, ph_up_volume_ml: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => handleTankVolumeChange('ph_up_volume_ml', e.target.value)}
  className="w-full bg-slate-900 border border-slate-800 rounded-lg py-2 px-3 text-white text-sm focus:ring-2 focus:ring-emerald-500 outline-none"
  />
  </div>
@@ -328,7 +429,7 @@ const Settings = () => {
  step="any"
  min="1"
  value={dosingConfig.ph_up_capacity_ml ?? 5000}
- onChange={(e) => setDosingConfig({ ...dosingConfig, ph_up_capacity_ml: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => setDosingConfig(prev => ({ ...prev, ph_up_capacity_ml: e.target.value }))}
  className="w-full bg-slate-900 border border-slate-800 rounded-lg py-2 px-3 text-white text-sm focus:ring-2 focus:ring-emerald-500 outline-none"
  />
  </div>
@@ -346,7 +447,7 @@ const Settings = () => {
  step="any"
  min="0"
  value={dosingConfig.ph_down_volume_ml ?? 500}
- onChange={(e) => setDosingConfig({ ...dosingConfig, ph_down_volume_ml: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => handleTankVolumeChange('ph_down_volume_ml', e.target.value)}
  className="w-full bg-slate-900 border border-slate-800 rounded-lg py-2 px-3 text-white text-sm focus:ring-2 focus:ring-rose-500 outline-none"
  />
  </div>
@@ -357,7 +458,7 @@ const Settings = () => {
  step="any"
  min="1"
  value={dosingConfig.ph_down_capacity_ml ?? 5000}
- onChange={(e) => setDosingConfig({ ...dosingConfig, ph_down_capacity_ml: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => setDosingConfig(prev => ({ ...prev, ph_down_capacity_ml: e.target.value }))}
  className="w-full bg-slate-900 border border-slate-800 rounded-lg py-2 px-3 text-white text-sm focus:ring-2 focus:ring-rose-500 outline-none"
  />
  </div>
@@ -379,7 +480,7 @@ const Settings = () => {
  min="5"
  max="600"
  value={dosingConfig.max_dose_time_sec ?? 60}
- onChange={(e) => setDosingConfig({ ...dosingConfig, max_dose_time_sec: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => setDosingConfig(prev => ({ ...prev, max_dose_time_sec: e.target.value }))}
  className="w-full bg-slate-950 border border-slate-800 rounded-lg py-2.5 px-4 text-white focus:ring-2 focus:ring-cyan-500 outline-none"
  />
  </div>
@@ -390,11 +491,11 @@ const Settings = () => {
  </label>
  <input
  type="number"
- step="0.5"
+ step="any"
  min="0.5"
  max="60"
  value={dosingConfig.min_dose_time_sec ?? 2.0}
- onChange={(e) => setDosingConfig({ ...dosingConfig, min_dose_time_sec: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => setDosingConfig(prev => ({ ...prev, min_dose_time_sec: e.target.value }))}
  className="w-full bg-slate-950 border border-slate-800 rounded-lg py-2.5 px-4 text-white focus:ring-2 focus:ring-cyan-500 outline-none"
  />
  </div>
@@ -408,7 +509,7 @@ const Settings = () => {
  min="0"
  max="120"
  value={dosingConfig.cooldown_minutes ?? 15}
- onChange={(e) => setDosingConfig({ ...dosingConfig, cooldown_minutes: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => setDosingConfig(prev => ({ ...prev, cooldown_minutes: e.target.value }))}
  className="w-full bg-slate-950 border border-slate-800 rounded-lg py-2.5 px-4 text-white focus:ring-2 focus:ring-cyan-500 outline-none"
  />
  </div>
@@ -422,7 +523,7 @@ const Settings = () => {
  min="1"
  max="120"
  value={dosingConfig.nutrient_gap_seconds ?? 10}
- onChange={(e) => setDosingConfig({ ...dosingConfig, nutrient_gap_seconds: e.target.value === '' ? '' : Number(e.target.value) })}
+ onChange={(e) => setDosingConfig(prev => ({ ...prev, nutrient_gap_seconds: e.target.value }))}
  className="w-full bg-slate-950 border border-slate-800 rounded-lg py-2.5 px-4 text-white focus:ring-2 focus:ring-cyan-500 outline-none"
  />
  </div>

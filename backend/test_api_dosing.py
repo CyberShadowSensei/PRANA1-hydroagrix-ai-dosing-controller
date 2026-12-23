@@ -124,7 +124,7 @@ def test_dosing_config_post_solution_tanks_sync(client):
         
         t4 = SolutionTanks.query.filter_by(tank_id=4).first()
         assert t4.current_volume_ml == 800.0
-        assert t4.capacity_ml == 800.0
+        assert t4.capacity_ml == 2000.0
 
 def test_manual_pump_start_stop_routes(client):
     """Verify POST /pump/<id>/start and /pump/<id>/stop routes control individual pumps and handle early stop."""
@@ -225,4 +225,64 @@ def test_pump_priming_route(client):
         assert res2.json['error'] == "Priming is already active"
         
     dosing.is_priming_active = False
+
+
+def test_dosing_config_exposes_and_accepts_calibration_factors(client):
+    """GET/POST /api/dosing_config exposes and accepts nutrient/pH calibration factors."""
+    m = mock_open(read_data=json.dumps({
+        "reservoir_volume_l": 50.0,
+        "nutrient_ml_per_l_per_ec": 3.5,
+        "ph_up_ml_per_l_per_ph": 0.8,
+        "ph_down_ml_per_l_per_ph": 0.6
+    }))
+    with patch('os.path.exists', return_value=True), patch('builtins.open', m):
+        res_get = client.get('/api/dosing_config')
+    assert res_get.status_code == 200
+    data = res_get.json
+    assert data["nutrient_ml_per_l_per_ec"] == 3.5
+    assert data["ph_up_ml_per_l_per_ph"] == 0.8
+    assert data["ph_down_ml_per_l_per_ph"] == 0.6
+
+    written = mock_open()
+    with patch('os.path.exists', return_value=False), patch('os.replace'), patch('builtins.open', written):
+        res_post = client.post('/api/dosing_config', json={
+            "nutrient_ml_per_l_per_ec": 4.2,
+            "ph_up_ml_per_l_per_ph": 1.1,
+            "ph_down_ml_per_l_per_ph": 0.9
+        })
+    assert res_post.status_code == 200
+    saved = json.loads("".join(c.args[0] for c in written().write.call_args_list))
+    assert saved["nutrient_ml_per_l_per_ec"] == 4.2
+    assert saved["ph_up_ml_per_l_per_ph"] == 1.1
+    assert saved["ph_down_ml_per_l_per_ph"] == 0.9
+
+
+def test_pump_start_rejects_invalid_duration_and_blocked_pump(client):
+    """/pump/<id>/start rejects duration <= 0 (400) and returns 409 without spawning thread when blocked."""
+    res_zero = client.post('/pump/1/start', json={"duration": 0})
+    assert res_zero.status_code == 400
+    res_neg = client.post('/pump/1/start', json={"duration": -5})
+    assert res_neg.status_code == 400
+
+    with patch('hal.pump_start', return_value=False) as mock_start, \
+         patch('threading.Thread') as mock_thread:
+        res_blocked = client.post('/pump/1/start', json={"duration": 5})
+    assert res_blocked.status_code == 409
+    mock_start.assert_called_once_with(1)
+    mock_thread.assert_not_called()
+
+
+def test_prime_pumps_thread_skips_logging_blocked_pumps(client):
+    """_prime_pumps_thread only logs Priming for pumps that actually started."""
+    import dosing
+    from routes import _prime_pumps_thread
+    dosing.is_priming_active = True
+    with patch('hal.pump_start', side_effect=[True, False]), \
+         patch('hal.pump_stop') as mock_stop, \
+         patch('routes.log_pump_action') as mock_log, \
+         patch('time.sleep'):
+        _prime_pumps_thread()
+    mock_stop.assert_called_once_with(1)
+    mock_log.assert_called_once_with(1, 5.0, "Priming")
+    assert dosing.is_priming_active is False
 

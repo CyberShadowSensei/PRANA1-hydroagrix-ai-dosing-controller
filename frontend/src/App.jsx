@@ -15,6 +15,7 @@ import Dashboard from "./components/Dashboard";
 import Pump from './components/Pump';
 import PlantPresets from "./components/PlantPresets";
 import Settings from "./pages/Settings";
+import DataLog from "./pages/DataLog";
 import './index.css';
 
 const SensorDashboard = () => {
@@ -32,6 +33,7 @@ const SensorDashboard = () => {
  <Route path="/pump" element={<Pump/>}/>
  <Route path="/plant-presets" element={<PlantPresets/>}/>
  <Route path="/settings" element={<Settings/>}/>
+ <Route path="/datalog" element={<DataLog/>}/>
  <Route path="/*" element={<Navigate to="/dashboard" replace />}/>
  </Route>
  </Routes>

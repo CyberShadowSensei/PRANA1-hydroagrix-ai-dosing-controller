@@ -76,7 +76,9 @@ describe('QuickCameraWidget', () => {
 
  await waitFor(() => {
  expect(axios.post).toHaveBeenCalledWith('/stop_stream');
- expect(mockOff).toHaveBeenCalledWith('camera_frame');
+ expect(mockOff).toHaveBeenCalledWith('camera_frame', expect.any(Function));
+ expect(mockOff).toHaveBeenCalledWith('connect', expect.any(Function));
+ expect(mockOff).toHaveBeenCalledWith('connect_error', expect.any(Function));
  });
  
  expect(screen.getByText('START')).toBeInTheDocument();

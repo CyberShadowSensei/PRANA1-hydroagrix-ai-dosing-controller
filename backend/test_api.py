@@ -205,3 +205,101 @@ def test_send_report_email_background_failure_logs_event(client):
                 assert len(logs) > 0
                 assert "SMTP connection error" in logs[0].message
 
+
+def test_download_database_csv_streams_non_archived(client):
+    """/download_database_csv streams text/csv attachment excluding archived rows."""
+    from models import PHData, TDSData, TemperatureHumidityData
+    db.session.add(PHData(ph_value=6.2, water_temp=22.0, air_temp=24.0, archived=False))
+    db.session.add(PHData(ph_value=9.9, water_temp=22.0, air_temp=24.0, archived=True))
+    db.session.add(TDSData(tds_value=1.8, water_temp=22.0, air_temp=24.0, archived=False))
+    db.session.add(TemperatureHumidityData(temperature=25.0, humidity=60.0, archived=False))
+    db.session.commit()
+
+    res = client.get('/download_database_csv')
+    assert res.status_code == 200
+    assert res.mimetype == 'text/csv'
+    assert 'attachment; filename=hydroponics_data.csv' in res.headers.get('Content-Disposition', '')
+    body = res.data.decode('utf-8')
+    assert '6.2' in body
+    assert '9.9' not in body
+    assert '1.8' in body
+
+
+def test_history_routes_filter_archived_false(client):
+    """/get_ph_history, /get_tds_history, /get_temperature_humidity_history exclude archived rows."""
+    from models import PHData, TDSData, TemperatureHumidityData
+    db.session.add_all([
+        PHData(ph_value=6.1, archived=False), PHData(ph_value=4.0, archived=True),
+        TDSData(tds_value=1.5, archived=False), TDSData(tds_value=3.9, archived=True),
+        TemperatureHumidityData(temperature=24.0, humidity=60.0, archived=False),
+        TemperatureHumidityData(temperature=39.0, humidity=15.0, archived=True),
+    ])
+    db.session.commit()
+
+    ph_res = client.get('/get_ph_history').json["ph_data"]
+    tds_res = client.get('/get_tds_history').json["tds_data"]
+    th_res = client.get('/get_temperature_humidity_history').json["temperature_humidity_data"]
+
+    assert [x["ph_value"] for x in ph_res] == [6.1]
+    assert [x["tds_value"] for x in tds_res] == [1.5]
+    assert [x["temperature"] for x in th_res] == [24.0]
+
+
+def test_get_latest_photo_prefers_bright_plant_stage_by_mtime(client, tmp_path):
+    """/get_latest_photo sorts by mtime, prefers plant_stage_*.jpg, and skips dark frames."""
+    import numpy as np
+    photo_dir = tmp_path / "photos"
+    photo_dir.mkdir()
+    bright = photo_dir / "plant_stage_bright.jpg"
+    dark = photo_dir / "plant_stage_dark.jpg"
+    other = photo_dir / "annotated_stage_other.jpg"
+    bright.write_bytes(b"bright")
+    dark.write_bytes(b"dark")
+    other.write_bytes(b"other")
+
+    now = time.time()
+    os.utime(bright, (now - 20, now - 20))
+    os.utime(dark, (now - 10, now - 10))
+    os.utime(other, (now, now))
+
+    def fake_imread(path):
+        if "dark" in path:
+            return np.zeros((10, 10, 3), dtype=np.uint8)
+        return np.full((10, 10, 3), 100, dtype=np.uint8)
+
+    with patch('routes.PHOTO_DIRECTORY', str(photo_dir)), \
+         patch('cv2.imread', side_effect=fake_imread):
+        res = client.get('/get_latest_photo')
+    assert res.status_code == 200
+    assert res.data == b"bright"
+
+
+def test_api_cycle_new_reads_email_config_and_cleans_temp_files(client, tmp_path):
+    """/api/cycle/new reads recipient from email_config and deletes temp CSV/JSON files."""
+    csv_file = tmp_path / "temp_report.csv"
+    json_file = tmp_path / "temp_report.json"
+    csv_file.write_text("csv")
+    json_file.write_text("{}")
+
+    with patch('routes.generate_cycle_reports', return_value=(str(csv_file), str(json_file))), \
+         patch.object(sensor_monitor, 'email_config', {"recipient_email": "grower@farm.com"}), \
+         patch.object(sensor_monitor, 'send_report', return_value=(True, "ok")) as mock_send:
+        res = client.post('/api/cycle/new')
+
+    assert res.status_code == 200
+    mock_send.assert_called_once()
+    assert not csv_file.exists()
+    assert not json_file.exists()
+
+
+def test_safe_get_json_empty_body_routes(client):
+    """Routes safely handle empty/non-JSON POST bodies without AttributeError."""
+    assert client.post('/refill_tank', data="not-json", content_type="text/plain").status_code == 400
+    assert client.post('/update_plant_status', data="", content_type="application/json").status_code == 200
+    assert client.post('/set_active_plant', data="", content_type="application/json").status_code == 200
+    with patch('builtins.open', create=True), patch('os.path.exists', return_value=False), \
+         patch.object(sensor_monitor, 'load_config'):
+        assert client.post('/update_email_config', data="", content_type="application/json").status_code == 200
+    with patch('dosing.save_system_config'), patch('os.path.exists', return_value=False):
+        assert client.post('/update_system_config', data="", content_type="application/json").status_code == 200
+

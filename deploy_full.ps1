@@ -18,8 +18,14 @@ Write-Host ""
 # ---------------------------------------------------------
 if (-not $SkipTests) {
     Write-Host "[1/5] Running automated backend test suite (pytest)..." -ForegroundColor Yellow
-    python -m pytest backend/ -v --tb=short -p no:cacheprovider
-    if ($LASTEXITCODE -ne 0) {
+    Push-Location backend
+    try {
+        python -m pytest -v --tb=short -p no:cacheprovider
+        $testExit = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    if ($testExit -ne 0) {
         Write-Host "Backend tests failed. Aborting deployment." -ForegroundColor Red
         exit 1
     }
@@ -64,7 +70,7 @@ if (Test-Path "start_reterminal.sh") {
 }
 
 # Exclude local build artifacts, virtual environments, node_modules, cache files, and production configs
-@("__pycache__", "instance", ".pytest_cache", "captured_photos", "node_modules", ".git", ".vscode", "email_config.json", "system_config.json", "mydatabase.db") | ForEach-Object {
+@("__pycache__", "instance", ".pytest_cache", "captured_photos", "node_modules", ".git", ".vscode", "email_config.json", "system_config.json", "mydatabase.db", "vision_state.json", "camera_ml.log", "*.log", "vision_dataset", "runs") | ForEach-Object {
     Remove-Item -Recurse -Force "$temp_dir\backend\$_" -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force "$temp_dir\frontend\$_" -ErrorAction SilentlyContinue
 }

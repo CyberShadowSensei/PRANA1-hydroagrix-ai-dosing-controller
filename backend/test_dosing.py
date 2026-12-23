@@ -73,17 +73,17 @@ class TestDosing(unittest.TestCase):
         mock_log_event.assert_any_call(
             "PUMP_ACTIVATION",
             "INFO",
-            "Dosed Nutrient A for 30.00s (Delta: 0.40 EC)"
+            "Dosed Nutrient A for 20.00s (Delta: 0.40 EC)"
         )
         mock_log_event.assert_any_call(
             "PUMP_ACTIVATION",
             "INFO",
-            "Dosed Nutrient B for 30.00s"
+            "Dosed Nutrient B for 20.00s"
         )
 
         # Verify log_pump_action calls
-        mock_log_pump.assert_any_call(1, 30.0, "Automatic", flow_rate_ml_per_sec=1.0)
-        mock_log_pump.assert_any_call(2, 30.0, "Automatic", flow_rate_ml_per_sec=1.0)
+        mock_log_pump.assert_any_call(1, 20.0, "Automatic", flow_rate_ml_per_sec=1.0)
+        mock_log_pump.assert_any_call(2, 20.0, "Automatic", flow_rate_ml_per_sec=1.0)
 
     @patch('os.path.exists')
     @patch('builtins.open')
@@ -126,7 +126,18 @@ class TestDosing(unittest.TestCase):
         dosing.request_dosing_cancellation()
         self.assertTrue(dosing.cancel_dosing_flag)
 
-        # Test _safe_pump_run exits early when cancel_dosing_flag is set
+        # Calling _safe_pump_run while cancel_dosing_flag is already True must not pulse GPIO
+        with patch('hal.pump_start') as mock_start, \
+             patch('hal.pump_stop') as mock_stop, \
+             patch('time.sleep') as mock_sleep:
+            actual = dosing._safe_pump_run(1, 10.0)
+            self.assertEqual(actual, 0.0)
+            mock_start.assert_not_called()
+            mock_stop.assert_not_called()
+            mock_sleep.assert_not_called()
+
+        # Test _safe_pump_run exits early when cancel_dosing_flag becomes set mid-run
+        dosing.cancel_dosing_flag = False
         with patch('hal.pump_start') as mock_start, \
              patch('hal.pump_stop') as mock_stop, \
              patch('time.sleep') as mock_sleep:
@@ -493,7 +504,7 @@ class TestDosing(unittest.TestCase):
     @patch('dosing.PlantStageStatus')
     @patch('dosing.SensorLimits')
     @patch('dosing.live_ph_data', [{"value": 6.0, "status": "OK"}])
-    @patch('dosing.live_tds_data', [{"value": 2.9, "status": "OK"}])
+    @patch('dosing.live_tds_data', [{"value": 3.2, "status": "OK"}])
     @patch('dosing.last_dosing_time', 0)
     @patch('dosing.sensor_monitor')
     @patch('dosing.log_event')
@@ -893,8 +904,388 @@ class TestDosingBugFixes(unittest.TestCase):
                 msg=f"Tank volume is {tank.current_volume_ml:.2f} mL; expected {expected_volume:.2f} mL — Bug 4: wrong flow rate used for deduction")
 
 
+class TestNutrientCoupledPhDownPreCompensation(unittest.TestCase):
+    """Tests for the Nutrient-Coupled pH Down Pre-Compensation feature.
+
+    When pH is above maximum AND a nutrient dose is also needed this cycle,
+    the system should predict the pH drop from planned nutrients and subtract
+    that 'credit' from the pH Down dose to prevent double-correcting pH.
+
+    Four cases to verify:
+      1. Full skip: credit >= delta → pH Down pump must NOT activate.
+      2. Partial reduction: credit < delta → pH Down dose is reduced (shorter runtime).
+      3. No EC needed: credit=0, full pH Down dose is issued.
+      4. Unlearned tracker (avg_ph_impact >= -0.001): no credit applied, full dose issued.
+    """
+
+    def setUp(self):
+        import dosing
+        import sensors
+        from config import app, db
+        from models import SolutionTanks
+        dosing._reset_dosing_state()
+        sensors.live_ph_data.clear()
+        sensors.live_tds_data.clear()
+        with app.app_context():
+            db.create_all()
+            SolutionTanks.query.delete()
+            for t_id, name in [(1, "Nutrient A"), (2, "Nutrient B"), (3, "pH UP"), (4, "pH DOWN")]:
+                db.session.add(SolutionTanks(
+                    tank_id=t_id, name=name,
+                    capacity_ml=5000.0, current_volume_ml=5000.0, last_alert_sent=0.0
+                ))
+            db.session.commit()
+
+    def _make_config(self, extra=None):
+        base = {
+            "reservoir_volume_l": 50.0,
+            "pump_flow_rate_ml_per_sec": 1.0,
+            "ph_down_ml_per_l_per_ph": 0.5,
+            "ph_up_ml_per_l_per_ph": 0.5,
+            "nutrient_ml_per_l_per_ec": 2.0,
+            "max_dose_time_sec": 300.0,
+            "dry_run_mode": False
+        }
+        if extra:
+            base.update(extra)
+        import json
+        return json.dumps(base)
+
+    @patch('os.path.exists')
+    @patch('builtins.open')
+    @patch('hal.pump_start')
+    @patch('hal.pump_stop')
+    @patch('time.sleep')
+    @patch('dosing.log_pump_action')
+    @patch('dosing.log_event')
+    @patch('dosing.nutrient_impact_tracker')
+    def test_ph_down_fully_skipped_when_nutrient_credit_covers_full_delta(
+        self, mock_tracker, mock_log_event, mock_log_pump,
+        mock_sleep, mock_stop, mock_start, mock_file_open, mock_exists
+    ):
+        """pH Down must NOT fire when planned nutrients will drop pH enough on their own.
+
+        Setup:
+          - pH = 6.8 (above max of 6.5) → delta = 6.8 - 6.3 (target) = 0.50
+          - EC = 0.8 (below min of 1.0) → nutrient dose IS needed
+          - Tracker reports -0.005 pH/mL. Planned nutrients ≈ 120 mL → credit = 0.6 > 0.5 delta
+        Expected:
+          - PH_DOWN_SKIPPED_NUTRIENT_CREDIT is logged
+          - Pump 4 (pH DOWN) is NEVER started
+        """
+        mock_exists.return_value = True
+        mock_file_open.return_value.__enter__.return_value.read.return_value = self._make_config()
+        # Tracker: -0.016 pH/mL. Planned nutrients = 40mL total (20mL A + 20mL B) → credit = 0.64 > 0.50 delta
+        mock_tracker.get_average_ph_impact_per_ml.return_value = -0.016
+
+        l_ph = DummyLimit(5.5, 6.5, is_active=True)
+        l_tds = DummyLimit(1.0, 2.0, is_active=True)
+
+        _async_dosing(ph_val=6.8, tds_val=0.8, l_ph=l_ph, l_tds=l_tds)
+
+        # Assert the skip event was logged
+        log_ids = [call.args[0] for call in mock_log_event.call_args_list]
+        self.assertIn(
+            "PH_DOWN_SKIPPED_NUTRIENT_CREDIT", log_ids,
+            "Expected PH_DOWN_SKIPPED_NUTRIENT_CREDIT event but it was not logged"
+        )
+
+        # Assert pump 4 was NEVER started
+        started_pumps = [call.args[0] for call in mock_start.call_args_list]
+        self.assertNotIn(
+            4, started_pumps,
+            f"Pump 4 (pH DOWN) should NOT have started — nutrients cover full pH correction. Started: {started_pumps}"
+        )
+
+    @patch('os.path.exists')
+    @patch('builtins.open')
+    @patch('hal.pump_start')
+    @patch('hal.pump_stop')
+    @patch('time.sleep')
+    @patch('dosing.log_pump_action')
+    @patch('dosing.log_event')
+    @patch('dosing.nutrient_impact_tracker')
+    def test_ph_down_reduced_when_nutrient_credit_is_partial(
+        self, mock_tracker, mock_log_event, mock_log_pump,
+        mock_sleep, mock_stop, mock_start, mock_file_open, mock_exists
+    ):
+        """pH Down dose must be reduced (but not zero) when nutrient credit only partially covers delta.
+
+        Setup:
+          - pH = 7.0 (above max of 6.5) → delta = 7.0 - 6.3 (target) = 0.70
+          - EC = 0.8 → nutrient dose IS needed
+          - Tracker: -0.001 pH/mL. Planned ≈ 120 mL → credit = 0.12 (partial)
+          - Full dose time (no credit): delta=0.70 * 50 * 0.5 / 1.0 = 17.5s
+          - Residual delta after credit: 0.70 - 0.12 = 0.58 → dose = 14.5s
+        Expected:
+          - PH_DOWN_REDUCED_NUTRIENT_CREDIT is logged
+          - Pump 4 IS started (partial dose needed)
+          - Pump 4 runtime < 17.5s (the uncredited baseline)
+        """
+        mock_exists.return_value = True
+        mock_file_open.return_value.__enter__.return_value.read.return_value = self._make_config()
+        mock_tracker.get_average_ph_impact_per_ml.return_value = -0.001
+
+        l_ph = DummyLimit(5.5, 6.5, is_active=True)
+        l_tds = DummyLimit(1.0, 2.0, is_active=True)
+
+        _async_dosing(ph_val=7.0, tds_val=0.8, l_ph=l_ph, l_tds=l_tds)
+
+        # Assert the reduction event was logged
+        log_ids = [call.args[0] for call in mock_log_event.call_args_list]
+        self.assertIn(
+            "PH_DOWN_REDUCED_NUTRIENT_CREDIT", log_ids,
+            "Expected PH_DOWN_REDUCED_NUTRIENT_CREDIT event but it was not logged"
+        )
+
+        # Assert pump 4 WAS started (residual dose is still needed)
+        started_pumps = [call.args[0] for call in mock_start.call_args_list]
+        self.assertIn(4, started_pumps, "Pump 4 should have started for the residual dose")
+
+        # Assert the logged runtime is less than the un-credited baseline (17.5s)
+        pump4_log_calls = [c for c in mock_log_pump.call_args_list if c.args[0] == 4]
+        self.assertTrue(len(pump4_log_calls) > 0, "Expected log_pump_action for pump 4")
+        actual_runtime = pump4_log_calls[0].args[1]
+        self.assertLess(
+            actual_runtime, 17.5,
+            f"pH Down runtime ({actual_runtime}s) should be less than uncredited baseline (17.5s)"
+        )
+
+    @patch('os.path.exists')
+    @patch('builtins.open')
+    @patch('hal.pump_start')
+    @patch('hal.pump_stop')
+    @patch('time.sleep')
+    @patch('dosing.log_pump_action')
+    @patch('dosing.log_event')
+    @patch('dosing.nutrient_impact_tracker')
+    def test_ph_down_full_dose_when_no_ec_needed(
+        self, mock_tracker, mock_log_event, mock_log_pump,
+        mock_sleep, mock_stop, mock_start, mock_file_open, mock_exists
+    ):
+        """pH Down must apply full dose when EC is already in range (no nutrient dose planned).
+
+        When no nutrients are needed this cycle there is no credit to apply.
+        The system should dose pH Down as normal.
+        """
+        mock_exists.return_value = True
+        mock_file_open.return_value.__enter__.return_value.read.return_value = self._make_config()
+        mock_tracker.get_average_ph_impact_per_ml.return_value = -0.005  # would give big credit if applied
+
+        l_ph = DummyLimit(5.5, 6.5, is_active=True)
+        l_tds = DummyLimit(1.0, 2.0, is_active=True)
+
+        # tds_val=1.5 → EC is IN range, no nutrient dose needed
+        _async_dosing(ph_val=7.0, tds_val=1.5, l_ph=l_ph, l_tds=l_tds)
+
+        # No skip/reduction events should fire
+        log_ids = [call.args[0] for call in mock_log_event.call_args_list]
+        self.assertNotIn("PH_DOWN_SKIPPED_NUTRIENT_CREDIT", log_ids)
+        self.assertNotIn("PH_DOWN_REDUCED_NUTRIENT_CREDIT", log_ids)
+
+        # Pump 4 should have started with the full dose
+        started_pumps = [call.args[0] for call in mock_start.call_args_list]
+        self.assertIn(4, started_pumps, "Pump 4 should dose normally when EC is in range")
+
+    @patch('os.path.exists')
+    @patch('builtins.open')
+    @patch('hal.pump_start')
+    @patch('hal.pump_stop')
+    @patch('time.sleep')
+    @patch('dosing.log_pump_action')
+    @patch('dosing.log_event')
+    @patch('dosing.nutrient_impact_tracker')
+    def test_ph_down_full_dose_when_tracker_unlearned(
+        self, mock_tracker, mock_log_event, mock_log_pump,
+        mock_sleep, mock_stop, mock_start, mock_file_open, mock_exists
+    ):
+        """pH Down must apply full dose if tracker hasn't learned nutrient acidity yet.
+
+        Safety guard: credit is ONLY applied when avg_ph_impact < -0.001.
+        If tracker returns 0.0 (unlearned) or a positive value, no credit is applied.
+        """
+        mock_exists.return_value = True
+        mock_file_open.return_value.__enter__.return_value.read.return_value = self._make_config()
+        # Tracker hasn't learned anything yet
+        mock_tracker.get_average_ph_impact_per_ml.return_value = 0.0
+
+        l_ph = DummyLimit(5.5, 6.5, is_active=True)
+        l_tds = DummyLimit(1.0, 2.0, is_active=True)
+
+        _async_dosing(ph_val=7.0, tds_val=0.8, l_ph=l_ph, l_tds=l_tds)
+
+        # No skip/reduction events should fire
+        log_ids = [call.args[0] for call in mock_log_event.call_args_list]
+        self.assertNotIn("PH_DOWN_SKIPPED_NUTRIENT_CREDIT", log_ids,
+            "Should NOT skip pH Down when tracker is unlearned")
+        self.assertNotIn("PH_DOWN_REDUCED_NUTRIENT_CREDIT", log_ids,
+            "Should NOT reduce pH Down when tracker is unlearned")
+
+        # Pump 4 should still fire at full dose
+        started_pumps = [call.args[0] for call in mock_start.call_args_list]
+        self.assertIn(4, started_pumps, "Pump 4 should dose fully when tracker has no learning")
+
+
+class TestP0P1DosingFixes(unittest.TestCase):
+    """Regression tests for Pump 1/2 cutoff, cancellation race, Tank 3 caching, and ghost observations."""
+
+    def setUp(self):
+        import dosing
+        import sensors
+        from config import app, db
+        from models import SolutionTanks, NutrientObservations
+        dosing._reset_dosing_state()
+        sensors.live_ph_data.clear()
+        sensors.live_tds_data.clear()
+        with app.app_context():
+            db.create_all()
+            SolutionTanks.query.delete()
+            NutrientObservations.query.delete()
+            for t_id, name in [(1, "Nutrient A"), (2, "Nutrient B"), (3, "pH UP"), (4, "pH DOWN")]:
+                db.session.add(SolutionTanks(
+                    tank_id=t_id, name=name,
+                    capacity_ml=5000.0, current_volume_ml=5000.0, last_alert_sent=0.0
+                ))
+            db.session.commit()
+
+    @patch('os.path.exists', return_value=True)
+    @patch('builtins.open')
+    @patch('hal.pump_start')
+    @patch('hal.pump_stop')
+    @patch('dosing.log_pump_action')
+    @patch('dosing.log_event')
+    @patch('dosing.check_tank_has_solution_permission', return_value=True)
+    def test_pump1_early_cutoff_does_not_cause_pump2_zero_second_run(
+        self, mock_perm, mock_log_event, mock_log_pump, mock_stop, mock_start, mock_open, mock_exists
+    ):
+        """Pump 1 and Pump 2 must have independent confirmation counters so Pump 2 never logs 0s."""
+        import sensors
+        mock_open.return_value.__enter__.return_value.read.return_value = """{
+            "reservoir_volume_l": 50.0,
+            "pump_flow_rate_ml_per_sec": 1.0,
+            "nutrient_ml_per_l_per_ec": 2.0,
+            "nutrient_gap_seconds": 0.0,
+            "max_dose_time_sec": 30.0
+        }"""
+        l_ph = DummyLimit(5.5, 6.5, is_active=False)
+        l_tds = DummyLimit(1.0, 2.0, is_active=True)
+
+        # Feed distinct high-EC samples on each sleep so Pump 1 hits 3 confirmations and stops early.
+        def sleep_side_effect(sec):
+            sensors.live_tds_data.append({"value": 1.5, "status": "OK", "time": len(sensors.live_tds_data)})
+
+        sensors.live_tds_data.append({"value": 1.5, "status": "OK", "time": 0})
+        with patch('time.sleep', side_effect=sleep_side_effect):
+            _async_dosing(ph_val=6.0, tds_val=0.8, l_ph=l_ph, l_tds=l_tds)
+
+        # Both Pump 1 and Pump 2 must have started and logged non-zero runtimes (no 0s pulse!)
+        pump_calls = {c.args[0]: c.args[1] for c in mock_log_pump.call_args_list}
+        self.assertIn(1, pump_calls)
+        self.assertIn(2, pump_calls)
+        self.assertGreater(pump_calls[1], 0.0)
+        self.assertGreater(pump_calls[2], 0.0)
+
+    @patch('os.path.exists', return_value=True)
+    @patch('builtins.open')
+    @patch('hal.pump_start')
+    @patch('hal.pump_stop')
+    @patch('dosing.log_pump_action')
+    @patch('dosing.log_event')
+    @patch('dosing.check_tank_has_solution_permission', return_value=True)
+    def test_cancellation_during_pump1_aborts_gap_and_pump2(
+        self, mock_perm, mock_log_event, mock_log_pump, mock_stop, mock_start, mock_open, mock_exists
+    ):
+        """If cancellation is requested during Pump 1, nut_gap_s sleep and Pump 2 must NOT run."""
+        import dosing
+        mock_open.return_value.__enter__.return_value.read.return_value = """{
+            "reservoir_volume_l": 50.0,
+            "pump_flow_rate_ml_per_sec": 1.0,
+            "nutrient_ml_per_l_per_ec": 2.0,
+            "nutrient_gap_seconds": 10.0,
+            "max_dose_time_sec": 30.0
+        }"""
+        l_ph = DummyLimit(5.5, 6.5, is_active=False)
+        l_tds = DummyLimit(1.0, 2.0, is_active=True)
+
+        sleep_args = []
+        def sleep_side_effect(sec):
+            sleep_args.append(sec)
+            dosing.request_dosing_cancellation()
+
+        # Pre-set a stale cancellation flag to also verify _async_dosing clears it once at start
+        dosing.cancel_dosing_flag = True
+        with patch('time.sleep', side_effect=sleep_side_effect):
+            _async_dosing(ph_val=6.0, tds_val=0.8, l_ph=l_ph, l_tds=l_tds)
+
+        started = [c.args[0] for c in mock_start.call_args_list]
+        self.assertEqual(started, [1], f"Only Pump 1 should have started before cancellation; got {started}")
+        self.assertNotIn(10.0, sleep_args, "nut_gap_s sleep should be skipped when Pump 1 was cancelled")
+
+    @patch('os.path.exists', return_value=True)
+    @patch('builtins.open')
+    @patch('hal.pump_start')
+    @patch('dosing.log_event')
+    @patch('dosing.check_tank_has_solution_permission')
+    def test_tank3_empty_cached_once_per_cycle(
+        self, mock_perm, mock_log_event, mock_start, mock_open, mock_exists
+    ):
+        """Tank 3 empty check must be cached per _async_dosing cycle so it is checked only once."""
+        mock_open.return_value.__enter__.return_value.read.return_value = """{
+            "reservoir_volume_l": 50.0,
+            "pump_flow_rate_ml_per_sec": 1.0,
+            "nutrient_ml_per_l_per_ec": 2.0,
+            "ph_up_ml_per_l_per_ph": 0.5,
+            "max_dose_time_sec": 30.0
+        }"""
+        mock_perm.side_effect = lambda tid: tid != 3
+
+        l_ph = DummyLimit(5.8, 6.2, is_active=True)
+        l_tds = DummyLimit(1.0, 2.0, is_active=True)
+        _async_dosing(ph_val=4.8, tds_val=0.8, l_ph=l_ph, l_tds=l_tds)
+
+        tank3_calls = [c for c in mock_perm.call_args_list if c.args[0] == 3]
+        self.assertEqual(len(tank3_calls), 1, f"Expected 1 Tank 3 check per cycle, got {len(tank3_calls)}")
+        mock_start.assert_not_called()
+
+    @patch('os.path.exists', return_value=True)
+    @patch('builtins.open')
+    @patch('hal.pump_start')
+    @patch('hal.pump_stop')
+    @patch('time.sleep')
+    @patch('dosing.log_pump_action')
+    @patch('dosing.log_event')
+    @patch('dosing.check_tank_has_solution_permission', return_value=True)
+    def test_positive_ph_impact_does_not_trigger_nutrient_ph_guard_or_ghost_obs(
+        self, mock_perm, mock_log_event, mock_log_pump, mock_sleep, mock_stop, mock_start, mock_open, mock_exists
+    ):
+        """Positive avg_ph_impact (basic nutrients) must NOT trigger NUTRIENT_PH_GUARD via abs(),
+        and skipped NUTRIENT_PH_GUARD doses must NOT create pending NutrientObservations."""
+        import dosing
+        mock_open.return_value.__enter__.return_value.read.return_value = """{
+            "reservoir_volume_l": 50.0,
+            "pump_flow_rate_ml_per_sec": 1.0,
+            "nutrient_ml_per_l_per_ec": 2.0,
+            "max_dose_time_sec": 30.0
+        }"""
+        l_ph = DummyLimit(5.8, 6.5, is_active=True)
+        l_tds = DummyLimit(1.0, 2.0, is_active=True)
+
+        # Case 1: positive impact +0.1 should NOT trigger NUTRIENT_PH_GUARD
+        with patch('dosing.nutrient_impact_tracker.get_average_ph_impact_per_ml', return_value=0.1):
+            _async_dosing(ph_val=5.9, tds_val=0.8, l_ph=l_ph, l_tds=l_tds)
+        guard_calls = [c for c in mock_log_event.call_args_list if c.args[0] == "NUTRIENT_PH_GUARD"]
+        self.assertEqual(len(guard_calls), 0)
+        self.assertIsNotNone(dosing.nutrient_impact_tracker.pending_evaluation)
+
+        # Case 2: negative impact -0.1 skips via NUTRIENT_PH_GUARD -> no pending observation recorded!
+        dosing._reset_dosing_state()
+        mock_log_event.reset_mock()
+        with patch('dosing.nutrient_impact_tracker.get_average_ph_impact_per_ml', return_value=-0.1):
+            _async_dosing(ph_val=5.9, tds_val=0.8, l_ph=l_ph, l_tds=l_tds)
+        guard_calls = [c for c in mock_log_event.call_args_list if c.args[0] == "NUTRIENT_PH_GUARD"]
+        self.assertEqual(len(guard_calls), 1)
+        self.assertIsNone(dosing.nutrient_impact_tracker.pending_evaluation)
+
+
 if __name__ == '__main__':
     unittest.main()
-
-
-

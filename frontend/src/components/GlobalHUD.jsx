@@ -19,9 +19,9 @@ const GlobalHUD = () => {
  const [connected, setConnected] = useState(false);
 
  useEffect(() => {
- socket.on('connect', () => setConnected(true));
- socket.on('disconnect', () => setConnected(false));
- socket.on('telemetry_update', (data) => {
+ const handleConnect = () => setConnected(true);
+ const handleDisconnect = () => setConnected(false);
+ const handleTelemetry = (data) => {
  const formatVal = (val, decimals) => {
  if (val === null || val === undefined) return '--';
  const num = parseFloat(val);
@@ -41,12 +41,16 @@ const GlobalHUD = () => {
  isDrainCycle: Boolean(data.is_drain_cycle),
  patternStatus: data.pattern_status || 'STATIC'
  });
- });
+ };
+
+ socket.on('connect', handleConnect);
+ socket.on('disconnect', handleDisconnect);
+ socket.on('telemetry_update', handleTelemetry);
 
  return () => {
- socket.off('connect');
- socket.off('disconnect');
- socket.off('telemetry_update');
+ socket.off('connect', handleConnect);
+ socket.off('disconnect', handleDisconnect);
+ socket.off('telemetry_update', handleTelemetry);
  };
  }, []);
 

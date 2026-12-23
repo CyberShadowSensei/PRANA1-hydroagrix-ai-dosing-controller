@@ -90,6 +90,27 @@ describe('PresetManagerModal', () => {
  expect(payload.stages.Harvesting.start_day).toBe(35);
  });
 
+ it('allows selecting Green Chilli avatar image when creating a preset', async () => {
+ render(
+ <PresetManagerModal isOpen={true} onClose={mockOnClose} onSave={mockOnSave} />
+ );
+
+ const nameInput = screen.getByPlaceholderText(/Enter plant name/i);
+ fireEvent.change(nameInput, { target: { value: 'Green Chilli Custom' } });
+
+ const chilliAvatar = screen.getByAltText('Green Chilli');
+ fireEvent.click(chilliAvatar.closest('div'));
+
+ const saveButton = screen.getByRole('button', { name: /Save Plant/i });
+ await act(async () => {
+ fireEvent.click(saveButton);
+ });
+
+ expect(mockOnSave).toHaveBeenCalledTimes(1);
+ const payload = mockOnSave.mock.calls[0][0];
+ expect(payload.image_url).toBe('/images/green_chilli.jpg');
+ });
+
  it('populates fields when editing an existing preset', () => {
  const presetToEdit = {
  id: 1,
@@ -111,5 +132,78 @@ describe('PresetManagerModal', () => {
  expect(screen.getByDisplayValue('8')).toBeInTheDocument();
  expect(screen.getByDisplayValue('18')).toBeInTheDocument();
  expect(screen.getByDisplayValue('22')).toBeInTheDocument();
+ });
+
+ it('preserves buffer_days and Maturity third-stage key when editing a preset', async () => {
+ const chilliPreset = {
+ id: 7,
+ name: 'Green Chilli',
+ image: '/images/green_chilli.jpg',
+ is_continuous_harvest: true,
+ stages: {
+ Seedling: { ec: { min: 0.8, max: 1.2 }, ph: { min: 5.5, max: 6.2 }, duration_days: 21, buffer_days: 3, start_day: 0 },
+ Vegetative: { ec: { min: 1.5, max: 2.2 }, ph: { min: 5.8, max: 6.5 }, duration_days: 25, buffer_days: 4, start_day: 24 },
+ Maturity: { ec: { min: 2.0, max: 2.8 }, ph: { min: 5.8, max: 6.5 }, duration_days: 57, buffer_days: 0, start_day: 53 },
+ },
+ };
+
+ render(
+ <PresetManagerModal isOpen={true} onClose={mockOnClose} presetToEdit={chilliPreset} onSave={mockOnSave} />
+ );
+
+ const saveButton = screen.getByRole('button', { name: /Save Plant/i });
+ await act(async () => {
+ fireEvent.click(saveButton);
+ });
+
+ expect(mockOnSave).toHaveBeenCalledTimes(1);
+ const payload = mockOnSave.mock.calls[0][0];
+ expect(payload.is_continuous_harvest).toBe(true);
+ expect(payload.stages.Seedling.buffer_days).toBe(3);
+ expect(payload.stages.Vegetative.buffer_days).toBe(4);
+ expect(payload.stages.Vegetative.start_day).toBe(24);
+ expect(payload.stages.Maturity).toBeDefined();
+ expect(payload.stages.Harvesting).toBeUndefined();
+ expect(payload.stages.Maturity.start_day).toBe(53);
+ expect(payload.stages.Maturity.buffer_days).toBe(0);
+ });
+
+ it('allows typing decimal values cleanly and validates min <= max', async () => {
+ render(
+ <PresetManagerModal isOpen={true} onClose={mockOnClose} onSave={mockOnSave} />
+ );
+
+ const nameInput = screen.getByPlaceholderText(/Enter plant name/i);
+ fireEvent.change(nameInput, { target: { value: 'Decimal Crop' } });
+
+ const seedlingMinEc = screen.getByTitle('Seedling Min EC');
+ const seedlingMaxEc = screen.getByTitle('Seedling Max EC');
+
+ fireEvent.change(seedlingMinEc, { target: { value: '0.05' } });
+ expect(seedlingMinEc.value).toBe('0.05');
+ fireEvent.change(seedlingMinEc, { target: { value: '0.85' } });
+ fireEvent.blur(seedlingMinEc);
+ expect(seedlingMinEc.value).toBe('0.85');
+
+ // Invalid min > max should block onSave and render alert
+ fireEvent.change(seedlingMinEc, { target: { value: '2.5' } });
+ fireEvent.change(seedlingMaxEc, { target: { value: '1.2' } });
+
+ const saveButton = screen.getByRole('button', { name: /Save Plant/i });
+ await act(async () => {
+ fireEvent.click(saveButton);
+ });
+
+ expect(mockOnSave).not.toHaveBeenCalled();
+ expect(screen.getByRole('alert')).toHaveTextContent(/Invalid EC range for Seedling/i);
+
+ // Fix range and save
+ fireEvent.change(seedlingMinEc, { target: { value: '0.85' } });
+ await act(async () => {
+ fireEvent.click(saveButton);
+ });
+
+ expect(mockOnSave).toHaveBeenCalledTimes(1);
+ expect(mockOnSave.mock.calls[0][0].stages.Seedling.ec.min).toBe(0.85);
  });
 });

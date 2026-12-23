@@ -12,21 +12,25 @@ const QuickCameraWidget = () => {
  const [liveStreamFrame, setLiveStreamFrame] = useState(null);
 
  useEffect(() => {
- if (isLiveStreaming) {
+ if (!isLiveStreaming) return;
+
  // Using singleton socket
- socket.on('connect', () => console.log('CameraWidget SocketIO: Connected'));
- socket.on('camera_frame', (data) => setLiveStreamFrame(`data:image/jpeg;base64,${data.image}`));
- socket.on('connect_error', (err) => console.error('CameraWidget Connection Error:', err));
+ const handleConnect = () => console.log('CameraWidget SocketIO: Connected');
+ const handleCameraFrame = (data) => setLiveStreamFrame(`data:image/jpeg;base64,${data.image}`);
+ const handleConnectError = (err) => console.error('CameraWidget Connection Error:', err);
+
+ socket.on('connect', handleConnect);
+ socket.on('camera_frame', handleCameraFrame);
+ socket.on('connect_error', handleConnectError);
  
  axios.post('/start_stream').catch(console.error);
- }
 
  return () => {
- socket.off('camera_frame');
- if (isLiveStreaming) {
+ socket.off('connect', handleConnect);
+ socket.off('camera_frame', handleCameraFrame);
+ socket.off('connect_error', handleConnectError);
  axios.post('/stop_stream').catch(console.error);
  setLiveStreamFrame(null);
- }
  };
  }, [isLiveStreaming]);
 

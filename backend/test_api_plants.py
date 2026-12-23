@@ -110,8 +110,8 @@ def test_complete_cycle(mock_report, mock_emit, client):
     status = PlantStageStatus.query.first()
     assert status.plant_name == ""
     assert status.plant_stage == "Idle"
-    # Decoupled: completing cycle does not reset state (mode) to False
-    assert status.state is True
+    assert status.state is False
+    assert status.cycle_start_date is None
     mock_report.assert_called_once_with("Completed")
     mock_emit.assert_called_with('grow_cycle_update', ANY)
     assert mock_emit.call_args[0][0] == 'grow_cycle_update'
@@ -240,14 +240,22 @@ def test_camera_ml_stage_transition_emit(mock_emit, mock_get_frame, mock_cv2, cl
         with patch('camera_ml.time.sleep', side_effect=_stop_on_long_sleep):
             with pytest.raises(RuntimeError, match="Stop thread"):
                 plant_monitor_thread()
+        status = PlantStageStatus.query.first()
+        # Schedule-controlled plant_stage is NOT clobbered by vision detection
+        assert status.plant_stage == "Seedling"
+        mock_emit.assert_called_with('grow_cycle_update', ANY)
+        assert mock_emit.call_args[0][0] == 'grow_cycle_update'
+        emitted_cycle = mock_emit.call_args[0][1]
+        assert emitted_cycle["phase"] == "Seedling"
+        assert emitted_cycle["ml_stage"] in ("Flowering", "Maturity")
     finally:
         camera_ml.plant_monitor_running = False
-
-    status = PlantStageStatus.query.first()
-
-    assert status.plant_stage == "Flowering"
-    mock_emit.assert_called_with('grow_cycle_update', ANY)
-    assert mock_emit.call_args[0][0] == 'grow_cycle_update'
+        camera_ml.invalidate_vision_cache()
+        if os.path.exists(camera_ml.VISION_STATE_PATH):
+            try:
+                os.remove(camera_ml.VISION_STATE_PATH)
+            except Exception:
+                pass
 
 def test_sensor_limits_includes_effective_autonomous_limits(client):
     response = client.get('/sensor/limits')
@@ -634,3 +642,178 @@ def test_change_grow_cycle_phase_endpoint(client):
         db.session.expire_all()
         s = PlantStageStatus.query.first()
         assert s.plant_stage == "Seedling"
+
+
+def test_seed_default_presets_includes_green_chilli_and_is_idempotent(client):
+    """Verify seed_default_presets seeds Green Chilli with valid phases, preserves hide state, and serves via /api/presets."""
+    from main import seed_default_presets
+    from grow_cycle_helper import calculate_current_growth_stage
+
+    with app.app_context():
+        seed_default_presets()
+        chilli = PlantPreset.query.filter_by(name="Green Chilli").first()
+        assert chilli is not None
+        assert chilli.image_url == "/images/green_chilli.jpg"
+        assert chilli.is_builtin is True
+        assert chilli.is_continuous_harvest is True
+        assert chilli.is_hidden is False
+
+        stages = json.loads(chilli.stages_json)
+        assert set(stages.keys()) == {"Seedling", "Vegetative", "Maturity"}
+        assert stages["Seedling"] == {
+            "duration_days": 21, "buffer_days": 3, "start_day": 0,
+            "ec": {"min": 0.8, "max": 1.2}, "ph": {"min": 5.5, "max": 6.2}
+        }
+        assert stages["Vegetative"] == {
+            "duration_days": 25, "buffer_days": 4, "start_day": 24,
+            "ec": {"min": 1.5, "max": 2.2}, "ph": {"min": 5.8, "max": 6.5}
+        }
+        assert stages["Maturity"] == {
+            "duration_days": 57, "buffer_days": 0, "start_day": 53,
+            "ec": {"min": 2.0, "max": 2.8}, "ph": {"min": 5.8, "max": 6.5}
+        }
+
+        # Verify stage and buffer day progression
+        day10 = calculate_current_growth_stage(stages, 10)
+        assert day10["active_phase"] == "Seedling"
+        assert day10["limits"]["ec"] == {"min": 0.8, "max": 1.2}
+
+        day22_buffer = calculate_current_growth_stage(stages, 22)
+        assert day22_buffer["active_phase"] == "Seedling"
+        assert day22_buffer["limits"]["ec"] == {"min": 1.2, "max": 1.2}
+        assert day22_buffer["limits"]["ph"] == {"min": 6.2, "max": 6.2}
+
+        day30 = calculate_current_growth_stage(stages, 30)
+        assert day30["active_phase"] == "Vegetative"
+        assert day30["limits"]["ec"] == {"min": 1.5, "max": 2.2}
+
+        day50_buffer = calculate_current_growth_stage(stages, 50)
+        assert day50_buffer["active_phase"] == "Vegetative"
+        assert day50_buffer["limits"]["ec"] == {"min": 2.2, "max": 2.2}
+        assert day50_buffer["limits"]["ph"] == {"min": 6.5, "max": 6.5}
+
+        day70 = calculate_current_growth_stage(stages, 70)
+        assert day70["active_phase"] == "Maturity"
+        assert day70["limits"]["ec"] == {"min": 2.0, "max": 2.8}
+
+        # Re-seeding must not duplicate rows
+        initial_count = PlantPreset.query.count()
+        seed_default_presets()
+        assert PlantPreset.query.count() == initial_count
+
+    # Verify /api/presets exposes Green Chilli
+    res = client.get('/api/presets')
+    assert res.status_code == 200
+    names = [p["name"] for p in res.get_json()]
+    assert "Green Chilli" in names
+
+    # Edge case: hiding Green Chilli must persist across re-seeding
+    with app.app_context():
+        chilli = PlantPreset.query.filter_by(name="Green Chilli").first()
+        chilli.is_hidden = True
+        db.session.commit()
+        seed_default_presets()
+        chilli_after = PlantPreset.query.filter_by(name="Green Chilli").first()
+        assert chilli_after.is_hidden is True
+
+    res_after = client.get('/api/presets')
+    assert res_after.status_code == 200
+    assert "Green Chilli" not in [p["name"] for p in res_after.get_json()]
+
+
+def test_presets_image_alias_and_validation(client):
+    """POST/PUT /api/presets accept 'image' or 'image_url' and reject empty name or non-positive duration_days."""
+    res_empty = client.post('/api/presets', json={"name": "   "})
+    assert res_empty.status_code == 400
+
+    res_zero = client.post('/api/presets', json={"name": "BadDur", "Seedling": {"duration_days": 0}})
+    assert res_zero.status_code == 400
+    res_neg = client.post('/api/presets', json={"name": "BadDur2", "Seedling": {"duration_days": -3}})
+    assert res_neg.status_code == 400
+
+    res_ok = client.post('/api/presets', json={
+        "name": "MintMaturity",
+        "image": "/images/mint.jpg",
+        "stages": {
+            "Seedling": {"duration_days": 10},
+            "Vegetative": {"duration_days": 20},
+            "Maturity": {"duration_days": 15}
+        }
+    })
+    assert res_ok.status_code == 201
+    preset = PlantPreset.query.filter_by(name="MintMaturity").first()
+    assert preset.image_url == "/images/mint.jpg"
+    stages = json.loads(preset.stages_json)
+    assert list(stages.keys()) == ["Seedling", "Vegetative", "Maturity"]
+    assert "Harvesting" not in stages
+
+    res_put_bad = client.put(f'/api/presets/{preset.id}', json={"name": ""})
+    assert res_put_bad.status_code == 400
+    res_put_ok = client.put(f'/api/presets/{preset.id}', json={
+        "name": "MintMaturity",
+        "image": "/images/mint2.jpg",
+        "stages": {"Seedling": {"duration_days": 12}, "Vegetative": {"duration_days": 20}, "Maturity": {"duration_days": 15}}
+    })
+    assert res_put_ok.status_code == 200
+    assert db.session.get(PlantPreset, preset.id).image_url == "/images/mint2.jpg"
+
+
+def test_change_phase_exact_day_and_no_bogus_recovery_email(client):
+    """change_phase sets current_day == target_start_day (no -1 off-by-one) and does not send INFO as RECOVERY."""
+    from sensors import sensor_monitor
+    preset = PlantPreset(
+        name="ChilliTest",
+        image_url="/images/chilli.jpg",
+        stages_json=json.dumps({
+            "Seedling": {"duration_days": 21, "start_day": 0},
+            "Vegetative": {"duration_days": 25, "start_day": 24},
+            "Maturity": {"duration_days": 57, "start_day": 53}
+        })
+    )
+    db.session.add(preset)
+    s = PlantStageStatus.query.first()
+    s.plant_name = "ChilliTest"
+    s.plant_stage = "Seedling"
+    s.cycle_start_date = datetime.utcnow()
+    db.session.commit()
+
+    with patch.object(sensor_monitor, 'send_email_alert') as mock_email:
+        res = client.post('/api/grow_cycle/change_phase', json={"direction": "next"})
+    assert res.status_code == 200
+    mock_email.assert_not_called()
+    data = res.get_json()
+    assert data["details"]["day"] == 24
+    assert data["details"]["phase"] == "Vegetative"
+
+
+def test_hidden_preset_excluded_on_lookup(client):
+    """Hidden presets (is_hidden=True) are ignored during active preset lookup."""
+    hidden = PlantPreset(
+        name="HiddenHerb",
+        image_url="/images/herb.jpg",
+        stages_json=json.dumps({"Seedling": {"start_day": 0, "duration_days": 10}}),
+        is_hidden=True
+    )
+    db.session.add(hidden)
+    s = PlantStageStatus.query.first()
+    s.plant_name = "HiddenHerb"
+    s.plant_stage = "Seedling"
+    s.state = True
+    s.cycle_start_date = datetime.utcnow()
+    db.session.commit()
+
+    res = client.post('/api/grow_cycle/change_phase', json={"direction": "next"})
+    assert res.status_code == 404
+
+    limits_res = client.get('/sensor/limits')
+    assert limits_res.status_code == 200
+
+
+def test_get_plant_status_includes_cycle_start_date(client):
+    """PlantStageStatus.to_json includes cycle_start_date."""
+    s = PlantStageStatus.query.first()
+    s.cycle_start_date = datetime(2026, 10, 1, 12, 0, 0)
+    db.session.commit()
+    res = client.get('/get_plant_status')
+    assert res.status_code == 200
+    assert res.json["cycle_start_date"] == "2026-10-01T12:00:00"

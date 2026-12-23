@@ -16,8 +16,34 @@ const Pump = (props) => {
  pump3: "stopped",
  pump4: "stopped"
  });
+ const [faultStatus, setFaultStatus] = useState({});
+ const [pumpError, setPumpError] = useState("");
+ const [isResettingFaults, setIsResettingFaults] = useState(false);
  const [duration, setDuration] = useState(5);
  const [saveStatus, setSaveStatus] = useState("");
+ const [highlightEcSection, setHighlightEcSection] = useState(false);
+
+ useEffect(() => {
+ try {
+ const params = new URLSearchParams(window.location.search);
+ if (params.get("focus") === "ec") {
+ setHighlightEcSection(true);
+ const scrollTimer = setTimeout(() => {
+ const el = document.getElementById("ec-limits-section");
+ if (el && typeof el.scrollIntoView === "function") {
+ el.scrollIntoView({ behavior: "smooth", block: "center" });
+ }
+ }, 150);
+ const clearTimer = setTimeout(() => setHighlightEcSection(false), 5000);
+ return () => {
+ clearTimeout(scrollTimer);
+ clearTimeout(clearTimer);
+ };
+ }
+ } catch {
+ // Ignore environments without window.location
+ }
+ }, []);
  const [pumpLogs, setPumpLogs] = useState([]);
  const [isProcessing, setIsProcessing] = useState({});
  const [isAutoMode, setIsAutoMode] = useState(false);
@@ -55,6 +81,7 @@ const Pump = (props) => {
  });
 
  const startPump = async (pumpId) => {
+ setPumpError("");
  setIsProcessing(prev => ({ ...prev, [pumpId]: true }));
  try {
  const response = await axios.post(`/pump/${pumpId}/start`, { duration });
@@ -63,12 +90,15 @@ const Pump = (props) => {
  }
  } catch (error) {
  console.error(`Error starting pump ${pumpId}:`, error);
+ const msg = error.response?.data?.error || error.response?.data?.message || error.message || `Failed to start Pump ${pumpId}`;
+ setPumpError(msg);
  } finally {
  setIsProcessing(prev => ({ ...prev, [pumpId]: false }));
  }
  };
 
  const stopPump = async (pumpId) => {
+ setPumpError("");
  setIsProcessing(prev => ({ ...prev, [pumpId]: true }));
  try {
  const response = await axios.post(`/pump/${pumpId}/stop`);
@@ -77,12 +107,15 @@ const Pump = (props) => {
  }
  } catch (error) {
  console.error(`Error stopping pump ${pumpId}:`, error);
+ const msg = error.response?.data?.error || error.response?.data?.message || error.message || `Failed to stop Pump ${pumpId}`;
+ setPumpError(msg);
  } finally {
  setIsProcessing(prev => ({ ...prev, [pumpId]: false }));
  }
  };
 
  const startAllPumps = async () => {
+ setPumpError("");
  setIsProcessing(prev => ({ ...prev, 'all': true }));
  try {
  const response = await axios.post(`/pump/all/start`, { duration });
@@ -91,12 +124,15 @@ const Pump = (props) => {
  }
  } catch (error) {
  console.error("Error starting all pumps:", error);
+ const msg = error.response?.data?.error || error.response?.data?.message || error.message || "Failed to start all pumps";
+ setPumpError(msg);
  } finally {
  setIsProcessing(prev => ({ ...prev, 'all': false }));
  }
  };
 
  const stopAllPumps = async () => {
+ setPumpError("");
  setIsProcessing(prev => ({ ...prev, 'all': true }));
  try {
  const response = await axios.post(`/pump/all/stop`);
@@ -105,6 +141,8 @@ const Pump = (props) => {
  }
  } catch (error) {
  console.error("Error stopping all pumps:", error);
+ const msg = error.response?.data?.error || error.response?.data?.message || error.message || "Failed to stop all pumps";
+ setPumpError(msg);
  } finally {
  setIsProcessing(prev => ({ ...prev, 'all': false }));
  }
@@ -114,11 +152,32 @@ const Pump = (props) => {
  const fetchPumpStatus = async () => {
  try {
  const response = await axios.get(`/pump/status`);
- if (response.status === 200) {
- setPumpStatus(response.data);
+ if (response.status === 200 && response.data) {
+ const { fault_status, ...pumps } = response.data;
+ setPumpStatus(prev => ({ ...prev, ...pumps }));
+ if (fault_status) {
+ setFaultStatus(fault_status);
+ }
  }
  } catch (error) {
  console.error("Error fetching pump status:", error);
+ }
+ };
+
+ const handleResetFaults = async (pumpKey = null) => {
+ setIsResettingFaults(true);
+ setPumpError("");
+ try {
+ const payload = pumpKey ? { pump_key: pumpKey } : {};
+ const response = await axios.post('/api/dosing/reset_faults', payload);
+ if (response.status === 200) {
+ await fetchPumpStatus();
+ }
+ } catch (error) {
+ console.error("Error resetting hardware faults:", error);
+ setPumpError(error.response?.data?.error || error.response?.data?.message || error.message || "Failed to reset hardware faults");
+ } finally {
+ setIsResettingFaults(false);
  }
  };
 
@@ -126,13 +185,50 @@ const Pump = (props) => {
  useEffect(() => {
  fetchPumpStatus();
  fetchLimits();
- socket.on('grow_cycle_update', fetchLimits);
- socket.on('pump_status_update', setPumpStatus);
+
+ const handleGrowCycleUpdate = () => {
+ fetchLimits();
+ };
+ const handleLimitsUpdated = () => {
+ fetchLimits();
+ };
+ const handlePumpStatusUpdate = (data) => {
+ if (!data) return;
+ const { fault_status, ...pumps } = data;
+ setPumpStatus(prev => ({ ...prev, ...pumps }));
+ if (fault_status) {
+ setFaultStatus(fault_status);
+ }
+ };
+
+ socket.on('grow_cycle_update', handleGrowCycleUpdate);
+ socket.on('limits_updated', handleLimitsUpdated);
+ socket.on('sensor_limits_updated', handleLimitsUpdated);
+ socket.on('pump_status_update', handlePumpStatusUpdate);
  return () => {
- socket.off('grow_cycle_update', fetchLimits);
- socket.off('pump_status_update', setPumpStatus);
+ socket.off('grow_cycle_update', handleGrowCycleUpdate);
+ socket.off('limits_updated', handleLimitsUpdated);
+ socket.off('sensor_limits_updated', handleLimitsUpdated);
+ socket.off('pump_status_update', handlePumpStatusUpdate);
  };
  }, []);
+
+ const handleToggleMode = async (targetMode) => {
+ const originalState = isAutoMode;
+ setIsAutoMode(targetMode);
+ try {
+ const response = await axios.post('/update_plant_status', { state: targetMode });
+ if (response.status !== 200) {
+ throw new Error('Failed to update mode');
+ }
+ await fetchLimits();
+ } catch (error) {
+ console.error("Error updating mode:", error);
+ setIsAutoMode(originalState);
+ setSaveStatus(error.response?.data?.error || "Error updating mode");
+ setTimeout(() => setSaveStatus(""), 3000);
+ }
+ };
 
  const fetchLimits = async () => {
  try {
@@ -307,7 +403,7 @@ const Pump = (props) => {
  <div>
  <p className="text-slate-300 text-sm font-medium">EC Monitoring</p>
  <p className="text-sm font-semibold text-white">
- {tdsLimits.active ? `${tdsLimits.min} - ${tdsLimits.max} ppm` : "Disabled"}
+ {tdsLimits.active ? `${tdsLimits.min} - ${tdsLimits.max} mS/cm` : "Disabled"}
  </p>
  </div>
  </div>
@@ -357,7 +453,8 @@ const Pump = (props) => {
  )}
  <button
  onClick={() => updateSensorLimits()}
- className="px-3 py-1.5 bg-blue-500/20 text-blue-300 hover:bg-blue-500/30 border border-blue-500/50 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5"
+ disabled={isAutoMode}
+ className={`px-3 py-1.5 bg-blue-500/20 text-blue-300 border border-blue-500/50 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${isAutoMode ? 'opacity-50 cursor-not-allowed' : 'hover:bg-blue-500/30'}`}
  title="Save Custom Sensor Limits"
  >
  Save Limits
@@ -376,9 +473,13 @@ const Pump = (props) => {
  <div className="flex items-start">
  <HiOutlineInformationCircle className="w-5 h-5 text-blue-400 mr-2 mt-0.5" />
  <div>
- <p className="text-sm font-medium text-blue-400">Manual Limits Mode Active</p>
+ <p className="text-sm font-medium text-blue-400">
+ {activePlant ? 'Manual Limits Mode Active' : 'Manual Mode (No Active Grow Cycle)'}
+ </p>
  <p className="text-xs text-slate-300 mt-1">
- Automated dosing is active using the sensor limits configured below. Plant preset limits are not applied — enable the sensors you want monitored and set your target ranges. Pumps will fire automatically when readings fall outside those bounds.
+ {activePlant
+ ? 'Plant preset targets are paused. Automated dosing uses the custom sensor limits configured below — enable the sensors you want monitored and set your target ranges.'
+ : 'Start a grow cycle in Plant Presets to enable automated dosing. You can still configure monitoring thresholds below and operate pumps manually.'}
  </p>
  </div>
  </div>
@@ -478,7 +579,7 @@ const Pump = (props) => {
  </div>
 
  {/* TDS Sensor Limits */}
- <div className="mb-6 bg-slate-800/40 rounded-lg p-5 border border-slate-700/30 hover:border-purple-500/20 transition-colors duration-300">
+ <div id="ec-limits-section" className={`mb-6 bg-slate-800/40 rounded-lg p-5 border transition-colors duration-300 ${highlightEcSection ? 'border-purple-400 ring-2 ring-purple-400/60' : 'border-slate-700/30 hover:border-purple-500/20'}`}>
  <div className="flex justify-between items-center mb-4">
  <div className="flex items-center">
  <div className={`w-2 h-2 rounded-full mr-2 ${tdsLimits.active ? "bg-purple-400" : "bg-slate-400"}`}></div>
@@ -506,32 +607,34 @@ const Pump = (props) => {
  <>
  <div className="grid grid-cols-2 gap-6 mb-4">
  <div>
- <label className="block text-xs text-slate-400 mb-1">Min Ec (ms/cm)</label>
+ <label className="block text-xs text-slate-400 mb-1">Min EC (mS/cm)</label>
  <input
  type="number"
  value={tdsLimits.min}
  onChange={(e) => handleInputChange("tds", "min", e.target.value)}
+ onBlur={() => updateSensorLimits()}
  min="0"
- max="20"
- step="0.5"
+ max="10"
+ step="0.1"
  disabled={isAutoMode}
  className="w-full py-2 px-3 rounded bg-slate-700/50 border border-slate-600/50 text-purple-300 text-sm focus:border-purple-500/50 focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed"
  />
- <p className="mt-1 text-xs text-slate-500">Nutrient A (Pump 1) will activate</p>
+ <p className="mt-1 text-xs text-slate-500">When EC drops below this value, Nutrients A &amp; B (Pumps 1 &amp; 2) will activate</p>
  </div>
  <div>
- <label className="block text-xs text-slate-400 mb-1">Max EC (ms/cm)</label>
+ <label className="block text-xs text-slate-400 mb-1">Max EC (mS/cm)</label>
  <input
  type="number"
  value={tdsLimits.max}
  onChange={(e) => handleInputChange("tds", "max", e.target.value)}
+ onBlur={() => updateSensorLimits()}
  min="0"
- max="20"
- step="0.5"
+ max="10"
+ step="0.1"
  disabled={isAutoMode}
  className="w-full py-2 px-3 rounded bg-slate-700/50 border border-slate-600/50 text-purple-300 text-sm focus:border-purple-500/50 focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed"
  />
- <p className="mt-1 text-xs text-slate-500">Nutrients B(Pump 2) will activate </p>
+ <p className="mt-1 text-xs text-slate-500">When EC rises above this value, dosing pauses (dilute reservoir with fresh water)</p>
  </div>
  </div>
 
@@ -542,7 +645,7 @@ const Pump = (props) => {
  <span className="text-xs text-slate-400">0</span>
  <span className="text-xs text-purple-400">{tdsLimits.min}</span>
  <span className="text-xs text-purple-400">{tdsLimits.max}</span>
- <span className="text-xs text-slate-400">20</span>
+ <span className="text-xs text-slate-400">10</span>
  </div>
  </div>
  </>
@@ -713,7 +816,7 @@ const Pump = (props) => {
  {/* Save Button */}
  <div className="flex items-center">
  <button
- onClick={updateSensorLimits}
+ onClick={() => updateSensorLimits()}
  disabled={isAutoMode}
  className={`bg-gradient-to-r from-blue-500 to-purple-500 hover:from-blue-600 hover:to-purple-600 text-white font-medium py-2 px-4 rounded-lg shadow-md transition-all duration-300 ${isAutoMode ? 'opacity-50 cursor-not-allowed' : ''}`}
  >
@@ -752,6 +855,52 @@ const Pump = (props) => {
  </span>
  </div>
  </div>
+
+ {/* Hardware Fault Suspension Warning Banner */}
+ {Object.values(faultStatus || {}).some(f => f && f.is_suspended === true) && (
+ <div className="mb-6 bg-rose-500/10 border border-rose-500/40 rounded-lg p-4">
+ <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+ <div>
+ <p className="text-sm font-semibold text-rose-400">
+ Hardware Fault Suspected — Auto-Dosing Suspended
+ </p>
+ <ul className="mt-1 space-y-1 text-xs text-slate-300">
+ {Object.values(faultStatus)
+ .filter(f => f && f.is_suspended === true)
+ .map((f, idx) => (
+ <li key={f.key || idx}>
+ <span className="font-semibold text-rose-300">{f.label || `Pump ${f.key}`}</span>
+ {f.resume_time_str ? ` (paused until ${f.resume_time_str})` : ''} — inspect tank level, tubing, or pump head.
+ </li>
+ ))}
+ </ul>
+ </div>
+ <button
+ type="button"
+ onClick={() => handleResetFaults()}
+ disabled={isResettingFaults}
+ className="px-4 py-2 bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/50 rounded-lg text-xs font-semibold transition-all whitespace-nowrap disabled:opacity-50"
+ >
+ {isResettingFaults ? "Resetting..." : "Refilled & Fixed"}
+ </button>
+ </div>
+ </div>
+ )}
+
+ {/* Pump Command Error Banner */}
+ {pumpError && (
+ <div className="mb-6 bg-rose-500/10 border border-rose-500/40 rounded-lg p-3 text-xs text-rose-300 flex items-center justify-between gap-2">
+ <span>{pumpError}</span>
+ <button
+ type="button"
+ onClick={() => setPumpError("")}
+ className="text-rose-400 hover:text-rose-200 font-semibold px-2"
+ aria-label="Dismiss pump error"
+ >
+ ✕
+ </button>
+ </div>
+ )}
 
  {/* Duration Selector */}
  <div className="mb-8 bg-slate-800/40 rounded-lg p-5 border border-slate-700/30 hover:border-emerald-500/20 transition-colors duration-300">

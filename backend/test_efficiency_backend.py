@@ -18,6 +18,7 @@ class TestMailCheckThrottle:
         import main
         orig = main._last_mail_check
         try:
+            main._mail_check_thread = None
             main._last_mail_check = time.time()
             with patch("main.process_status_mail_check") as mc, \
                  patch("main.check_and_adjust_sensors"), \
@@ -33,14 +34,18 @@ class TestMailCheckThrottle:
                     main.fetch_loop()
                 except StopIteration:
                     pass
+                if main._mail_check_thread is not None:
+                    main._mail_check_thread.join(timeout=2.0)
             mc.assert_not_called()
         finally:
             main._last_mail_check = orig
+            main._mail_check_thread = None
 
     def test_throttle_allows_call_after_60s(self):
         import main
         orig = main._last_mail_check
         try:
+            main._mail_check_thread = None
             main._last_mail_check = time.time() - 61.0
             with patch("main.process_status_mail_check") as mc, \
                  patch("main.check_and_adjust_sensors"), \
@@ -56,15 +61,19 @@ class TestMailCheckThrottle:
                     main.fetch_loop()
                 except StopIteration:
                     pass
+                if main._mail_check_thread is not None:
+                    main._mail_check_thread.join(timeout=2.0)
             mc.assert_called_once()
         finally:
             main._last_mail_check = orig
+            main._mail_check_thread = None
 
     def test_throttle_updates_timestamp_after_call(self):
         import main
         orig = main._last_mail_check
         before = time.time()
         try:
+            main._mail_check_thread = None
             main._last_mail_check = time.time() - 61.0
             with patch("main.process_status_mail_check"), \
                  patch("main.check_and_adjust_sensors"), \
@@ -80,9 +89,48 @@ class TestMailCheckThrottle:
                     main.fetch_loop()
                 except StopIteration:
                     pass
+                if main._mail_check_thread is not None:
+                    main._mail_check_thread.join(timeout=2.0)
             assert main._last_mail_check >= before
         finally:
             main._last_mail_check = orig
+            main._mail_check_thread = None
+
+    def test_fetch_loop_does_not_stall_on_slow_mail_check(self):
+        import main, threading
+        orig = main._last_mail_check
+        started = threading.Event()
+        release = threading.Event()
+        def slow_mail():
+            started.set()
+            release.wait(timeout=2.0)
+        try:
+            main._mail_check_thread = None
+            main._last_mail_check = time.time() - 61.0
+            t0 = time.perf_counter()
+            with patch("main.process_status_mail_check", side_effect=slow_mail), \
+                 patch("main.check_and_adjust_sensors"), \
+                 patch("main.fetch_ph", return_value={"ph_value": 7.0}), \
+                 patch("main.fetch_tds", return_value={"tds_value": 1.5}), \
+                 patch("main.fetch_th", return_value={"temperature": 25.0, "humidity": 60.0}), \
+                 patch("main.live_th_data", [{"t": 25.0, "h": 60.0, "status": "OK"}]), \
+                 patch("sensors.get_water_temp", return_value=(25.0, False)), \
+                 patch("main.socketio"), \
+                 patch("main.hal"), \
+                 patch("time.sleep", side_effect=StopIteration):
+                try:
+                    main.fetch_loop()
+                except StopIteration:
+                    pass
+            elapsed = time.perf_counter() - t0
+            assert elapsed < 0.5
+            assert started.wait(timeout=1.0)
+        finally:
+            release.set()
+            if main._mail_check_thread is not None:
+                main._mail_check_thread.join(timeout=2.0)
+            main._last_mail_check = orig
+            main._mail_check_thread = None
 
 
 

@@ -51,9 +51,9 @@ def generate_cycle_report(report_type):
     start_date = status.cycle_start_date
     end_date = datetime.utcnow()
     
-    ph_data = PHData.query.filter(PHData.timestamp >= start_date, PHData.timestamp <= end_date).order_by(PHData.timestamp).all()
-    tds_data = TDSData.query.filter(TDSData.date >= start_date, TDSData.date <= end_date).order_by(TDSData.date).all()
-    th_data = TemperatureHumidityData.query.filter(TemperatureHumidityData.date >= start_date, TemperatureHumidityData.date <= end_date).order_by(TemperatureHumidityData.date).all()
+    ph_data = PHData.query.filter(PHData.timestamp >= start_date, PHData.timestamp <= end_date, PHData.archived == False).order_by(PHData.timestamp).all()
+    tds_data = TDSData.query.filter(TDSData.date >= start_date, TDSData.date <= end_date, TDSData.archived == False).order_by(TDSData.date).all()
+    th_data = TemperatureHumidityData.query.filter(TemperatureHumidityData.date >= start_date, TemperatureHumidityData.date <= end_date, TemperatureHumidityData.archived == False).order_by(TemperatureHumidityData.date).all()
     
     csv_buffer = io.StringIO()
     writer = csv.writer(csv_buffer)

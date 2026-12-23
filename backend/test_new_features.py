@@ -398,7 +398,7 @@ class TestMandatoryCycleAndTankCapacities:
         assert tank4.capacity_ml == 6300.0
 
     def test_grow_cycle_details_returns_advisory_ml_stage(self, client):
-        """get_active_grow_cycle_details() returns status.plant_stage under 'ml_stage'."""
+        """get_active_grow_cycle_details() falls back to status.plant_stage under 'ml_stage' when no vision summary exists."""
         from grow_cycle_helper import get_active_grow_cycle_details
 
         stages = {"Vegetative": {"start_day": 0, "advice": "Grow Veg"}}
@@ -414,7 +414,8 @@ class TestMandatoryCycleAndTankCapacities:
         db.session.add(status)
         db.session.commit()
 
-        details = get_active_grow_cycle_details()
+        with patch('grow_cycle_helper._get_advisory_vision_summary', return_value=None):
+            details = get_active_grow_cycle_details(force_refresh=True)
         assert details["active"] is True
         assert details["ml_stage"] == "Flowering"
 
@@ -453,6 +454,129 @@ class TestPhotoArtifactPruning:
 
         assert not os.path.exists(old_file), "Old photo was not pruned"
         assert os.path.exists(new_file), "New photo was incorrectly pruned"
+
+
+class TestBackendBugFixes:
+
+    def test_db_cache_force_refresh_on_commit_and_shallow_copy(self, client):
+        """after_commit refreshes db_cache via force=True and getters return shallow copies."""
+        import db_cache
+        from models import SensorLimits
+        db.session.add(SensorLimits(sensor_type="ph", min_value=5.5, max_value=6.5, is_active=True))
+        db.session.add(SolutionTanks(tank_id=1, name="Nutrient A", capacity_ml=5000.0, current_volume_ml=4000.0))
+        db.session.commit()
+
+        lim1 = db_cache.get_sensor_limit("ph")
+        assert lim1["min"] == 5.5
+        lim1["min"] = 99.0  # Mutating returned copy must not corrupt cache
+        assert db_cache.get_sensor_limit("ph")["min"] == 5.5
+
+        tank1 = db_cache.get_solution_tank(1)
+        assert tank1["current_volume_ml"] == 4000.0
+        tank1["current_volume_ml"] = 0.0
+        assert db_cache.get_solution_tank(1)["current_volume_ml"] == 4000.0
+
+        # DB update + commit refreshes cache automatically
+        row = SensorLimits.query.filter_by(sensor_type="ph").first()
+        row.min_value = 5.8
+        db.session.commit()
+        assert db_cache.get_sensor_limit("ph")["min"] == 5.8
+
+    def test_insight_engine_phdata_timestamp_archived_and_independent_rules(self, client):
+        """InsightEngine.get_avg handles PHData.timestamp, filters archived=False, and evaluates rules independently."""
+        from insight_engine import insight_engine
+        from models import PHData, TDSData, TemperatureHumidityData, ProactiveInsight
+        now = datetime.utcnow()
+
+        # Seed archived extreme rows that must be ignored
+        db.session.add(PHData(ph_value=12.0, timestamp=now - timedelta(minutes=5), archived=True))
+        # Seed active rows triggering BOTH Rule 1 (HOT_DRY_ENV) and Rule 3 (NUTRIENT_LOCKOUT)
+        db.session.add(TDSData(tds_value=1.0, date=now - timedelta(hours=1, minutes=5), archived=False))
+        db.session.add(TDSData(tds_value=1.25, date=now - timedelta(minutes=5), archived=False))
+        db.session.add(PHData(ph_value=6.0, timestamp=now - timedelta(hours=4, minutes=5), archived=False))
+        db.session.add(PHData(ph_value=6.8, timestamp=now - timedelta(minutes=5), archived=False))
+        db.session.add(TemperatureHumidityData(temperature=31.0, humidity=35.0, date=now - timedelta(minutes=20), archived=False))
+        db.session.commit()
+
+        insight_engine._evaluate_rules()
+        titles = {i.title for i in ProactiveInsight.query.all()}
+        assert "High Evaporation Detected" in titles
+        assert "Potential Nutrient Lockout" in titles
+
+    def test_pump_log_float_duration_and_aggregation_filters(self, client):
+        """PumpLog stores float duration; aggregation_loop filters TH status=='OK' and rolls back on error."""
+        from models import PumpLog, PHData, TDSData, TemperatureHumidityData
+        import main
+        p = PumpLog(pump_name="Pump 1", duration=1.75, trigger_type="Automatic")
+        db.session.add(p)
+        db.session.commit()
+        assert db.session.get(PumpLog, p.id).duration == 1.75
+
+        with main._agg_lock:
+            main._agg_ph_buffer.clear()
+            main._agg_tds_buffer.clear()
+            main._agg_th_buffer.clear()
+            main._agg_ph_buffer.append({"value": 6.1, "status": "OK", "is_drain_cycle": False, "water_temp": None, "air_temp": 24.0})
+            main._agg_tds_buffer.append({"value": 1.6, "effective_value": 1.6, "status": "OK", "is_drain_cycle": False, "water_temp": 22.0, "air_temp": 24.0})
+            main._agg_th_buffer.append({"t": 25.0, "h": 0.0, "status": "ERROR"})
+            main._agg_th_buffer.append({"t": 27.0, "h": 65.0, "status": "OK"})
+
+        with patch('time.sleep', side_effect=[None, StopIteration]):
+            try:
+                main.aggregation_loop()
+            except StopIteration:
+                pass
+
+        assert PHData.query.first().ph_value == 6.1
+        assert TDSData.query.first().tds_value == 1.6
+        th_row = TemperatureHumidityData.query.first()
+        assert th_row.temperature == 27.0
+        assert th_row.humidity == 65.0
+
+    def test_daily_digest_loop_jitter_resilience_and_photo_record_pruning(self, client):
+        """daily_digest_loop handles 02:01 jitter and prunes PhotoRecord >30 days."""
+        from models import PhotoRecord
+        import main
+        from sensors import IST
+
+        old_photo = PhotoRecord(
+            filename="old.jpg",
+            google_drive_link="captured_photos/old.jpg",
+            captured_at=datetime.utcnow() - timedelta(days=35)
+        )
+        new_photo = PhotoRecord(
+            filename="new.jpg",
+            google_drive_link="captured_photos/new.jpg",
+            captured_at=datetime.utcnow() - timedelta(days=2)
+        )
+        db.session.add_all([old_photo, new_photo])
+        db.session.commit()
+
+        jitter_201 = IST.localize(datetime(2026, 10, 10, 2, 1, 30))
+        with patch('main.generate_timelapse') as mock_tl, \
+             patch('main.prune_old_photos'), \
+             patch('time.sleep', side_effect=StopIteration), \
+             patch('main.datetime') as mock_dt:
+            mock_dt.now.return_value = jitter_201
+            mock_dt.utcnow.side_effect = datetime.utcnow
+            try:
+                main.daily_digest_loop()
+            except StopIteration:
+                pass
+
+        mock_tl.assert_called_once()
+        remaining = PhotoRecord.query.all()
+        assert [r.filename for r in remaining] == ["new.jpg"]
+
+    def test_run_migrations_creates_indexes(self, client):
+        """run_migrations creates indexes on light_bulb, moisture_sensor_data, and preset_audit_log."""
+        from sqlalchemy import inspect
+        import main
+        main.run_migrations()
+        insp = inspect(db.engine)
+        for tbl in ('light_bulb', 'moisture_sensor_data', 'preset_audit_log'):
+            idx_names = {idx['name'] for idx in insp.get_indexes(tbl)}
+            assert f"idx_{tbl}_date" in idx_names
 
 
 if __name__ == '__main__':

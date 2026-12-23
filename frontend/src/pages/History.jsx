@@ -6,6 +6,21 @@ import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import { capitalizeFirstLetter } from '../hooks/capitalize';
 
+const parseHistoryDate = (dateStr) => {
+ if (!dateStr || typeof dateStr !== 'string') return new Date(0);
+ let normalized = dateStr.trim();
+ if (normalized.includes(' IST')) {
+ normalized = normalized.replace(' IST', '+05:30');
+ } else if (normalized.includes(' UTC')) {
+ normalized = normalized.replace(' UTC', 'Z');
+ } else if (normalized.includes(' GMT')) {
+ normalized = normalized.replace(' GMT', 'Z');
+ }
+ normalized = normalized.replace(/^(\d{4}-\d{2}-\d{2})\s+/, '$1T');
+ const parsed = new Date(normalized);
+ return isNaN(parsed.getTime()) ? new Date(0) : parsed;
+};
+
 const History = () => {
  const [temperatureHumidityData, setTemperatureHumidityData] = useState([]);
  const [moistureData, setMoistureData] = useState([]);
@@ -62,7 +77,17 @@ const History = () => {
  const downloadCSV = async () => {
  try {
  const response = await axios.get('/download_database_csv', { responseType: 'blob' });
- if (response.status === 200) {
+ if (response.status === 200 && response.data) {
+ if (
+ typeof Blob !== 'undefined' &&
+ response.data instanceof Blob &&
+ response.data.type &&
+ response.data.type.includes('application/json')
+ ) {
+ const text = await response.data.text();
+ console.error("Unexpected JSON response for CSV download:", text);
+ return;
+ }
  const url = window.URL.createObjectURL(response.data);
  const a = document.createElement('a');
  a.href = url;
@@ -87,17 +112,11 @@ const History = () => {
  const historyResponse = await axios.get('/get_temperature_humidity_history');
  const historyData = historyResponse.data;
 
- const formattedData = historyData.temperature_humidity_data.map(item => {
- // Parse the timestamp manually to handle the IST timezone
- const timestampStr = item.date;
- // Remove the IST part and replace with a standard timezone offset
- const standardTimestamp = timestampStr.includes("IST") 
- ? timestampStr.replace(" IST", "+05:30") 
- : timestampStr;
- 
+ const formattedData = (historyData?.temperature_humidity_data || []).map(item => {
+ const timestampStr = item.date || item.timestamp || '';
  return {
- time: item.date, // Keep original for display
- date: new Date(standardTimestamp), // Create proper date object
+ time: timestampStr, // Keep original for display
+ date: parseHistoryDate(timestampStr), // Create proper date object
  temperature: parseFloat(item.temperature),
  humidity: parseFloat(item.humidity)
  };
@@ -125,12 +144,16 @@ const History = () => {
  try {
  const response = await axios.get('/get_moisture_data');
  const data = response.data;
- const formattedData = data.moisture_data.map((item) => ({
- time: new Date(item.date).toLocaleTimeString(),
- date: new Date(item.date), // Keep the date object for sorting
+ const formattedData = (data?.moisture_data || []).map((item) => {
+ const timestampStr = item.date || item.timestamp || '';
+ const parsedDate = parseHistoryDate(timestampStr);
+ return {
+ time: parsedDate.getTime() > 0 ? parsedDate.toLocaleTimeString() : '—',
+ date: parsedDate, // Keep the date object for sorting
  level: parseFloat(item.moisture_level),
- state: item.state,
- }));
+ state: item.state || 'Unknown',
+ };
+ });
  
  // Sort by date descending (newest first) and take only top 10
  const sortedData = formattedData
@@ -156,17 +179,11 @@ const History = () => {
  const historyResponse = await axios.get('/get_tds_history');
  const historyData = historyResponse.data;
 
- const formattedData = historyData.tds_data.map(item => {
- // Parse the timestamp manually to handle the IST timezone
- const timestampStr = item.date;
- // Remove the IST part and replace with a standard timezone offset
- const standardTimestamp = timestampStr.includes("IST") 
- ? timestampStr.replace(" IST", "+05:30") 
- : timestampStr;
- 
+ const formattedData = (historyData?.tds_data || []).map(item => {
+ const timestampStr = item.date || item.timestamp || '';
  return {
- time: item.date, // Keep original for display
- date: new Date(standardTimestamp), // Create proper date object
+ time: timestampStr, // Keep original for display
+ date: parseHistoryDate(timestampStr), // Create proper date object
  tds_value: parseFloat(item.tds_value)
  };
  });
@@ -192,16 +209,11 @@ const History = () => {
  const historyResponse = await axios.get('/get_ph_history');
  const historyData = historyResponse.data;
 
- const formattedData = historyData.ph_data.map(item => {
- // Parse the timestamp manually to handle the IST timezone
- const timestampStr = item.timestamp;
- // Remove the IST part and replace with a standard timezone offset
- // IST is typically UTC+5:30
- const standardTimestamp = timestampStr.replace(" IST", "+05:30");
- 
+ const formattedData = (historyData?.ph_data || []).map(item => {
+ const timestampStr = item.timestamp || item.date || '';
  return {
- time: item.timestamp, // Keep original for display
- date: new Date(standardTimestamp), // Create proper date object
+ time: timestampStr, // Keep original for display
+ date: parseHistoryDate(timestampStr), // Create proper date object
  ph_value: parseFloat(item.ph_value)
  };
  });
@@ -295,10 +307,10 @@ const History = () => {
  <span className="text-white font-medium">{data.time}</span>
  <div className="flex justify-between mt-1">
  <span className={`${
- data.state.toLowerCase() === 'wet' ? 'text-blue-400' :
- data.state.toLowerCase() === 'moist' ? 'text-green-400' : 'text-yellow-400'
+ (data.state || '').toLowerCase() === 'wet' ? 'text-blue-400' :
+ (data.state || '').toLowerCase() === 'moist' ? 'text-green-400' : 'text-yellow-400'
  } capitalize`}>
- {data.state}
+ {data.state || 'Unknown'}
  </span>
  <span className="text-indigo-400">{data.level}</span>
  </div>

@@ -42,7 +42,7 @@ def refresh_cache_on_commit(session):
         _refreshing = True
         import db_cache
         import grow_cycle_helper
-        db_cache.init_cache(app, db)
+        db_cache.init_cache(app, db, force=True)
         grow_cycle_helper.invalidate_cache()
     except Exception:
         pass

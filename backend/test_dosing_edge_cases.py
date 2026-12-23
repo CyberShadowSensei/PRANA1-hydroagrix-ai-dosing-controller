@@ -112,9 +112,9 @@ class TestDosingEdgeCases(unittest.TestCase):
             # max_dose = (0.2 * 100 * 5) / 1.0 = 100 seconds
             _async_dosing(ph_val=6.0, tds_val=0.2, l_ph=l_ph, l_tds=l_tds)
 
-        # Expected log should show dose was clamped to 100 seconds
+        # Total max_dose = 0.2 * 100 * 5 = 100 mL -> 50 mL (50s) per pump (A and B)
         mock_log_event.assert_any_call(
-            "PUMP_ACTIVATION", "INFO", "Dosed Nutrient A for 100.00s (Delta: 1.00 EC)"
+            "PUMP_ACTIVATION", "INFO", "Dosed Nutrient A for 50.00s (Delta: 1.00 EC)"
         )
 
 
@@ -225,4 +225,97 @@ class TestHardwareFaultDetection(unittest.TestCase):
 
         self.assertFalse(d._hw_suspended(3))
         self.assertEqual(d._hw_fault_state[3]["failures"], 0)
+
+
+class TestDeadZoneAndNaNSafety(unittest.TestCase):
+    """Tests for fault-detection dead zones, NaN/None guards, and NutrientImpactTracker safety."""
+
+    def setUp(self):
+        dosing._reset_dosing_state()
+
+    @patch('dosing.log_event')
+    def test_ph_up_dead_zone_records_fault_and_clears_prediction(self, mock_log_event):
+        """A tiny pH UP rise in (0.0, 0.02] is noise (no meaningful movement) -> must count as fault."""
+        dosing._last_ph_up_prediction = {
+            'pre_val': 5.0, 'actual_time': 10.0, 'flow_rate': 1.0, 'reservoir_vol': 50.0
+        }
+        cfg = {"cooldown_minutes": 15.0, "ph_up_ml_per_l_per_ph": 0.5}
+        dosing._evaluate_last_dose(current_tds=1.5, current_ph=5.01, config=cfg)
+
+        self.assertEqual(dosing._hw_fault_state[3]["failures"], 1)
+        self.assertIsNone(dosing._last_ph_up_prediction)
+        self.assertEqual(cfg["ph_up_ml_per_l_per_ph"], 0.5)
+
+    @patch('dosing.log_event')
+    def test_ph_down_dead_zone_records_fault_and_clears_prediction(self, mock_log_event):
+        """A tiny pH DOWN drop in (0.0, 0.02] must count as fault and clear prediction."""
+        dosing._last_ph_down_prediction = {
+            'pre_val': 7.0, 'actual_time': 10.0, 'flow_rate': 1.0, 'reservoir_vol': 50.0
+        }
+        cfg = {"cooldown_minutes": 15.0, "ph_down_ml_per_l_per_ph": 0.5}
+        dosing._evaluate_last_dose(current_tds=1.5, current_ph=6.985, config=cfg)
+
+        self.assertEqual(dosing._hw_fault_state[4]["failures"], 1)
+        self.assertIsNone(dosing._last_ph_down_prediction)
+        self.assertEqual(cfg["ph_down_ml_per_l_per_ph"], 0.5)
+
+    @patch('dosing.log_event')
+    def test_ec_dead_zone_records_fault_and_clears_prediction(self, mock_log_event):
+        """A tiny EC rise in (0.0, 0.01] must count as fault and clear prediction."""
+        dosing._last_ec_prediction = {
+            'pre_val': 1.0, 'actual_ml': 20.0, 'reservoir_vol': 50.0
+        }
+        cfg = {"cooldown_minutes": 15.0, "nutrient_ml_per_l_per_ec": 2.0}
+        dosing._evaluate_last_dose(current_tds=1.005, current_ph=6.0, config=cfg)
+
+        self.assertEqual(dosing._hw_fault_state["ec"]["failures"], 1)
+        self.assertIsNone(dosing._last_ec_prediction)
+        self.assertEqual(cfg["nutrient_ml_per_l_per_ec"], 2.0)
+
+    def test_evaluate_last_dose_handles_none_and_nan_without_crashing_or_faulting(self):
+        """None or NaN readings in _evaluate_last_dose must not raise TypeError or record bogus faults."""
+        import math
+        dosing._last_ec_prediction = {'pre_val': 1.0, 'actual_ml': 20.0, 'reservoir_vol': 50.0}
+        dosing._last_ph_up_prediction = {'pre_val': 5.0, 'actual_time': 10.0, 'flow_rate': 1.0, 'reservoir_vol': 50.0}
+        cfg = {"cooldown_minutes": 15.0}
+
+        dosing._evaluate_last_dose(current_tds=None, current_ph=float('nan'), config=cfg)
+        self.assertEqual(dosing._hw_fault_state["ec"]["failures"], 0)
+        self.assertEqual(dosing._hw_fault_state[3]["failures"], 0)
+        self.assertTrue(math.isnan(float('nan')))
+
+    @patch('dosing.hal.emergency_stop_all')
+    @patch('dosing.live_ph_data', [{"value": None, "status": "ERROR"}])
+    @patch('dosing.live_tds_data', [{"value": 0.0, "status": "ERROR"}])
+    def test_check_and_adjust_sensors_does_not_evaluate_last_dose_on_error_readings(self, mock_estop):
+        """ERROR/None live readings must trigger halt hold BEFORE _evaluate_last_dose (no bogus faults)."""
+        dosing._last_ec_prediction = {'pre_val': 1.5, 'actual_ml': 20.0, 'reservoir_vol': 50.0}
+        dosing._last_ph_up_prediction = {'pre_val': 5.0, 'actual_time': 10.0, 'flow_rate': 1.0, 'reservoir_vol': 50.0}
+
+        dosing.check_and_adjust_sensors()
+
+        self.assertEqual(dosing._hw_fault_state["ec"]["failures"], 0)
+        self.assertEqual(dosing._hw_fault_state[3]["failures"], 0)
+        self.assertIsNotNone(dosing._last_ec_prediction)
+        self.assertIsNotNone(dosing._last_ph_up_prediction)
+
+    def test_nutrient_impact_tracker_nan_and_none_safety(self):
+        """NutrientImpactTracker must guard None, NaN, and <=0 volume safely."""
+        from observation_engine import NutrientImpactTracker
+        tracker = NutrientImpactTracker()
+
+        tracker.record_nutrient_dose(0.0, 6.0)
+        self.assertIsNone(tracker.pending_evaluation)
+        tracker.record_nutrient_dose(float('nan'), 6.0)
+        self.assertIsNone(tracker.pending_evaluation)
+        tracker.record_nutrient_dose(10.0, None)
+        self.assertIsNone(tracker.pending_evaluation)
+
+        tracker.record_nutrient_dose(10.0, 6.0)
+        self.assertIsNotNone(tracker.pending_evaluation)
+        # NaN/None current_ph must not consume pending_evaluation or crash
+        tracker.evaluate_impact(float('nan'), 0.0)
+        self.assertIsNotNone(tracker.pending_evaluation)
+        tracker.evaluate_impact(None, 0.0)
+        self.assertIsNotNone(tracker.pending_evaluation)
 

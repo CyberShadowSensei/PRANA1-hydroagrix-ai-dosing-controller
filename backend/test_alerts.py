@@ -350,5 +350,202 @@ def test_recovery_email_cooldown_1h(client, monitor):
         assert log2.status == "SKIPPED_COOLDOWN"
 
 
+def test_digest_readings_avoid_drain_cycle_ec_dip(client):
+    """Verify _get_digest_sensor_readings never reports a drain-cycle EC dip as reservoir EC."""
+    from models import TDSData, PHData
+    from sensors import live_ph_data, live_tds_data, live_th_data
+    from routes import _get_digest_sensor_readings
+
+    live_ph_data.clear()
+    live_tds_data.clear()
+    live_th_data.clear()
+    live_th_data.append({"t": 22.0, "h": 70.0, "status": "OK", "time": datetime.now()})
+
+    # Case A: live buffer still contains an earlier submerged sample before drain began
+    live_ph_data.append({"value": 5.9, "status": "OK", "is_drain_cycle": False})
+    live_ph_data.append({"value": 5.8, "status": "DRAIN_CYCLE", "is_drain_cycle": True})
+    live_tds_data.append({"value": 1.05, "effective_value": 1.05, "status": "OK", "is_drain_cycle": False})
+    live_tds_data.append({"value": 0.43, "effective_value": 1.05, "status": "DRAIN_CYCLE", "is_drain_cycle": True})
+
+    ph, tds, note, t, h = _get_digest_sensor_readings()
+    assert ph == 5.9
+    assert tds == 1.05
+    assert note == ""
+
+    # Case B: all live samples are confirmed periodic drain cycle -> uses effective_value plateau
+    live_tds_data.clear()
+    live_tds_data.append({"value": 0.43, "effective_value": 1.08, "status": "DRAIN_CYCLE", "is_drain_cycle": True})
+    _, tds_b, note_b, _, _ = _get_digest_sensor_readings()
+    assert tds_b == 1.08
+    assert "water cycle active" in note_b
+
+    # Case C: unconfirmed drain cycle (effective_value == raw 0.43) falls back to clean TDSData DB average
+    live_tds_data.clear()
+    live_tds_data.append({"value": 0.43, "effective_value": 0.43, "status": "LOW_EC_ALERT", "is_drain_cycle": True})
+    db_tds = [TDSData(tds_value=0.98, water_temp=22.0, air_temp=24.0)]
+    _, tds_c, note_c, _, _ = _get_digest_sensor_readings(tds_rows=db_tds)
+    assert tds_c == 0.98
+    assert "water cycle active" in note_c
+
+
+def test_digest_event_summary_formats_ist_timestamps(client, monitor):
+    """Verify digest event summary converts UTC timestamps to IST and omits drain-cycle EC dips."""
+    from models import EventLog, TDSData
+    from sensors import live_ph_data, live_tds_data, live_th_data
+    from routes import _async_send_report_email_worker
+
+    live_ph_data.clear()
+    live_tds_data.clear()
+    live_th_data.clear()
+    live_ph_data.append({"value": 5.8, "status": "OK", "is_drain_cycle": False})
+    live_tds_data.append({"value": 0.43, "effective_value": 1.12, "status": "DRAIN_CYCLE", "is_drain_cycle": True})
+    live_th_data.append({"t": 22.0, "h": 75.0, "status": "OK", "time": datetime.now()})
+
+    with app.app_context():
+        ev = EventLog(
+            event_id="EC_DANGER_ALARM",
+            category="ALARM",
+            message="EC value 1.22 exceeds limit 1.2. Dosing halted.",
+            timestamp=datetime.utcnow().replace(hour=2, minute=31, second=0, microsecond=0)
+        )
+        db.session.add(ev)
+        db.session.commit()
+
+    with patch('routes.sensor_monitor', monitor), \
+         patch.object(monitor, 'send_report', return_value=(True, "ok")) as mock_report, \
+         patch('routes.generate_pdf_report_bytes', return_value=b"pdf"):
+        _async_send_report_email_worker(app, include_ml_analysis=False)
+
+    mock_report.assert_called_once()
+    body_text = mock_report.call_args[0][1]
+    html_body = mock_report.call_args[1]["html_body"]
+    assert "1.12" in body_text
+    assert "0.43" not in body_text
+    assert "08:01" in body_text
+    assert "#fee2e2" in html_body
+    assert "# fee2e2" not in html_body
+
+
+def test_process_status_mail_check_suppressed_when_live_entry_is_drain_cycle(client, monitor):
+    """Verify process_status_mail_check suppresses alerts when latest live TDS entry is marked is_drain_cycle."""
+    from sensors import circulation_tracker, live_ph_data, live_tds_data
+    from routes import process_status_mail_check
+
+    live_ph_data.clear()
+    live_tds_data.clear()
+    live_ph_data.append({"value": 5.8, "status": "OK", "is_drain_cycle": False, "time": datetime.now()})
+    live_tds_data.append({"value": 0.31, "effective_value": 0.31, "status": "LOW_EC_ALERT", "is_drain_cycle": True, "time": datetime.now()})
+    circulation_tracker.is_drain_cycle = False
+
+    with patch('routes.sensor_monitor', monitor), patch.object(monitor, 'check_sensor_reading') as mock_check:
+        process_status_mail_check()
+        mock_check.assert_not_called()
+
+
+def test_send_email_alert_info_severity_is_informational(client, monitor):
+    """severity='INFO' sends [INFO] System Notification, not [RECOVERY] / SYSTEM RESOLVED."""
+    with patch('smtplib.SMTP') as mock_smtp:
+        mock_server = MagicMock()
+        mock_smtp.return_value.__enter__.return_value = mock_server
+        res = monitor.send_email_alert('SYSTEM', 'Phase updated cleanly.', 'INFO', bypass_cooldown=True)
+    assert res is True
+    mock_smtp.assert_called_once_with('smtp.gmail.com', 587, timeout=15)
+    sent_msg = mock_server.send_message.call_args[0][0]
+    assert "[INFO]" in str(sent_msg['Subject'])
+    assert "[RECOVERY]" not in str(sent_msg['Subject'])
+    audit = EmailAuditLog.query.order_by(EmailAuditLog.id.desc()).first()
+    assert audit.alert_type == "INFO"
+    assert audit.status == "SENT"
+
+
+def test_send_report_uses_15s_smtp_timeout(client, monitor):
+    """send_report passes timeout=15 to smtplib.SMTP."""
+    with patch('smtplib.SMTP') as mock_smtp:
+        mock_server = MagicMock()
+        mock_smtp.return_value.__enter__.return_value = mock_server
+        ok, _ = monitor.send_report("Subject", "Body")
+    assert ok is True
+    mock_smtp.assert_called_once_with('smtp.gmail.com', 587, timeout=15)
+
+
+def test_recovery_failure_keeps_is_faulted_true(client, monitor):
+    """When RECOVERY email fails to send, is_faulted remains True so recovery retries later."""
+    monitor.sensor_states['ph']['is_faulted'] = True
+    with patch('smtplib.SMTP', side_effect=smtplib.SMTPConnectError(421, b'Busy')):
+        monitor.check_sensor_reading('ph', 6.0, user_limits={'is_active': True, 'min': 5.5, 'max': 6.5})
+    assert monitor.sensor_states['ph']['is_faulted'] is True
+
+
+def test_backlog_logs_expired_and_sent_audit_and_preserves_html(client, monitor):
+    """process_email_backlog_items logs EXPIRED/SENT in EmailAuditLog and does not double-wrap <body>."""
+    from main import process_email_backlog_items
+    expired = EmailBacklog(
+        subject="Old Alert",
+        body_text="old",
+        recipients="a@b.com",
+        alert_type="DANGER",
+        created_at=datetime.utcnow() - timedelta(hours=2)
+    )
+    valid = EmailBacklog(
+        subject="Fresh Alert",
+        body_text="fresh",
+        body_html="<html><body><p>Hello</p></body></html>",
+        recipients="a@b.com",
+        alert_type="DANGER",
+        created_at=datetime.utcnow() - timedelta(minutes=5)
+    )
+    db.session.add_all([expired, valid])
+    db.session.commit()
+
+    mock_server = MagicMock()
+    mock_smtp_ctx = MagicMock()
+    mock_smtp_ctx.__enter__.return_value = mock_server
+
+    with patch('sensors.sensor_monitor', monitor), \
+         patch('smtplib.SMTP', return_value=mock_smtp_ctx):
+        process_email_backlog_items()
+
+    assert EmailBacklog.query.count() == 0
+    expired_audit = EmailAuditLog.query.filter_by(subject="Old Alert", status="EXPIRED").first()
+    sent_audit = EmailAuditLog.query.filter_by(subject="Fresh Alert", status="SENT").first()
+    assert expired_audit is not None
+    assert sent_audit is not None
+    sent_msg = mock_server.send_message.call_args[0][0]
+    html_payload = sent_msg.get_payload()[0].get_payload()[1].get_payload(decode=True).decode('utf-8')
+    assert html_payload.lower().count("<body>") == 1
+    assert html_payload.lower().count("</body>") == 1
+
+
+def test_digest_distinct_messages_and_water_temp_label(client, monitor):
+    """Digest preserves distinct event messages under same event_id and labels estimated vs real water temp."""
+    from models import EventLog
+    from sensors import live_ph_data, live_tds_data, live_th_data
+    from routes import _async_send_report_email_worker
+
+    live_ph_data.clear()
+    live_tds_data.clear()
+    live_th_data.clear()
+    live_ph_data.append({"value": 6.0, "status": "OK", "is_drain_cycle": False})
+    live_tds_data.append({"value": 1.5, "effective_value": 1.5, "status": "OK", "is_drain_cycle": False})
+    live_th_data.append({"t": 26.0, "h": 65.0, "status": "OK", "time": datetime.now()})
+
+    db.session.add(EventLog(event_id="SYS_WARN", category="WARNING", message="Tank 1 low"))
+    db.session.add(EventLog(event_id="SYS_WARN", category="WARNING", message="Tank 3 empty"))
+    db.session.commit()
+
+    with patch('routes.sensor_monitor', monitor), \
+         patch.object(monitor, 'send_report', return_value=(True, "ok")) as mock_report, \
+         patch('routes.generate_pdf_report_bytes', return_value=b"pdf"), \
+         patch('sensors.get_water_temp', return_value=(24.0, True)):
+        _async_send_report_email_worker(app, include_ml_analysis=False)
+
+    body_text = mock_report.call_args[0][1]
+    html_body = mock_report.call_args[1]["html_body"]
+    assert "Tank 1 low" in body_text
+    assert "Tank 3 empty" in body_text
+    assert "Estimated Water Temp (from Air)" in html_body
+    assert "Estimated Water Temp (from Air)" in body_text
+
+
 
 
