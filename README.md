@@ -1,7 +1,7 @@
 <!-- Hydroagrix Automated Smart Dosing & Nutrient Controller (Production Grade) -->
-# Prana 1: The AI-Enabled Nutrient Dosing Unit
+# PRANA 1 — Precision Resource & Nutrient Automation
 
-> **An autonomous, self-learning hydroponic engine engineered to eliminate human error in precision agriculture.**
+> **An autonomous, self-learning hydroponic nutrient dosing unit engineered to eliminate human error in precision agriculture.**
 > Prana 1 transforms volatile hydroponic reservoirs into stable, mathematically predictable environments using closed-loop adaptive dosing, circulation-aware telemetry, proactive EC trial intelligence, and decoupled edge computer vision.
 
 > [!NOTE]

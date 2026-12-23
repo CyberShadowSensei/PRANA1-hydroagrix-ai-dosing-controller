@@ -1,7 +1,7 @@
 # Prana 1 Operator Onboarding Guide
 
 ## Introduction
-Prana 1 is an enterprise-grade automated dosing controller. This guide provides step-by-step instructions for initial reservoir setup, sensor calibration, solution replenishment, and autonomous crop cycle launching.
+PRANA 1 (**Precision Resource & Nutrient Automation**) is an enterprise-grade automated dosing controller. This guide provides step-by-step instructions for initial reservoir setup, sensor calibration, solution replenishment, and autonomous crop cycle launching.
 
 ## First-Time Reservoir Setup
 1. Fill main reservoir with reverse osmosis (RO) or clean tap water.

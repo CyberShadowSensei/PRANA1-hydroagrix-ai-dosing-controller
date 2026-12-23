@@ -1,9 +1,9 @@
-# Prana 1 - Complete System Documentation
+# PRANA 1 (Precision Resource & Nutrient Automation) - Complete System Documentation
 
 > **Complete Onboarding & Reference Guide for Incoming Developers**  
-> **Last Updated:** September 2026  
-> **Repository:** `CyberShadowSensei/hydroagrix-ai-dosing-controller`  
-> **System Status:** Production Ready & Verified (258 Automated Tests Passing: 227 Backend Pytest + 31 Frontend Vitest)
+> **Last Updated:** December 2026  
+> **Repository:** `CyberShadowSensei/PRANA1-hydroagrix-ai-dosing-controller`  
+> **System Status:** Production Ready & Verified (390 Automated Tests Passing: 331 Backend Pytest + 59 Frontend Vitest)
 
 
 ---
@@ -24,7 +24,7 @@
 
 ## 1. System Overview & High-Level Architecture
 
-**Prana 1** is an automated, closed-loop hydroponic nutrient and pH management platform engineered for Raspberry Pi / Seeed reTerminal embedded hardware. 
+**PRANA 1 (Precision Resource & Nutrient Automation)** is an automated, closed-loop hydroponic nutrient and pH management platform engineered for Raspberry Pi / Seeed reTerminal embedded hardware. 
 
 The system operates in two primary modes:
 - **Autonomous Mode**: The system monitors pH and Electrical Conductivity (EC / TDS) and automatically drives 4 peristaltic pumps to maintain target chemical ranges defined by crop growth presets. The scheduled grow cycle progression dictates active dosing limits and phase transitions, while an edge vision model periodically analyzes leaf coverage to classify growth stages for informational monitoring.
